@@ -1,2 +1,3 @@
 /minispanner
 *.test
+internal/raft/minispanner-raft-*.json

@@ -2,6 +2,7 @@
 package raft
 
 import (
+	"fmt"
 	"math/rand"
 	"sort"
 	"sync"
@@ -217,6 +218,13 @@ func (n *RaftNode) startElection() {
 	lastLogIndex := n.log.lastIndex()
 	lastLogTerm := n.log.lastTerm()
 	peers := append([]string(nil), n.peers...)
+	// Persist the new term and self-vote before any RequestVote goes out:
+	// a crash after sending but before persisting could make this node
+	// forget it already voted for itself in this term.
+	if err := n.persistLocked(); err != nil {
+		n.mu.Unlock()
+		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+	}
 	n.mu.Unlock()
 
 	votes := 1
@@ -318,6 +326,14 @@ func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 		n.signalReset()
 	}
 
+	// Term and vote must be durable before the candidate can see this
+	// reply and count it toward a majority: otherwise a crash and restart
+	// could let this node grant a second, conflicting vote in a term it
+	// already voted in.
+	if err := n.persistLocked(); err != nil {
+		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+	}
+
 	return reply
 }
 
@@ -338,6 +354,13 @@ func (n *RaftNode) Propose(command []byte) (index uint64, term uint64, isLeader 
 	term = n.currentTerm
 	index = n.log.lastIndex() + 1
 	n.log.append(LogEntry{Term: term, Index: index, Command: command})
+	// Persist the new entry before it goes out to any peer: otherwise a
+	// crash right after replicating (but before persisting) could make
+	// the leader forget an entry a follower already has and has acted on.
+	if err := n.persistLocked(); err != nil {
+		n.mu.Unlock()
+		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+	}
 	peers := append([]string(nil), n.peers...)
 	n.mu.Unlock()
 
@@ -544,6 +567,12 @@ func (n *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRepl
 	n.signalReset()
 
 	if !n.log.matches(args.PrevLogIndex, args.PrevLogTerm) {
+		// The term may have changed above even though the append itself
+		// is rejected, so persist before replying either way.
+		if err := n.persistLocked(); err != nil {
+			n.mu.Unlock()
+			panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+		}
 		reply := AppendEntriesReply{Term: n.currentTerm, Success: false}
 		n.mu.Unlock()
 		return reply
@@ -559,6 +588,15 @@ func (n *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRepl
 			n.log.truncateFrom(idx)
 		}
 		n.log.append(e)
+	}
+
+	// The leader will see Success=true and may count this toward a
+	// majority (and tell a client its Propose succeeded), so the term and
+	// log entries just accepted must be durable before that reply goes
+	// out.
+	if err := n.persistLocked(); err != nil {
+		n.mu.Unlock()
+		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
 	}
 
 	lastNewIndex := args.PrevLogIndex + uint64(len(args.Entries))
