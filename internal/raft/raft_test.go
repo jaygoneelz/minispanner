@@ -2,6 +2,7 @@ package raft
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -9,25 +10,46 @@ import (
 // fakeTransport routes RequestVote RPCs directly to in-memory nodes, acting
 // as a stand-in for the real transport implemented in a later task.
 type fakeTransport struct {
-	nodes map[string]*RaftNode
+	mu      sync.Mutex
+	nodes   map[string]*RaftNode
+	blocked map[string]bool
 }
 
 func newFakeTransport() *fakeTransport {
-	return &fakeTransport{nodes: make(map[string]*RaftNode)}
+	return &fakeTransport{nodes: make(map[string]*RaftNode), blocked: make(map[string]bool)}
 }
 
 func (t *fakeTransport) register(n *RaftNode) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.nodes[n.id] = n
 }
 
+// setBlocked makes Send fail for RPCs addressed to id, simulating a
+// partitioned/unreachable node, until unblocked.
+func (t *fakeTransport) setBlocked(id string, blocked bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.blocked[id] = blocked
+}
+
 func (t *fakeTransport) Send(to string, rpc any) (any, error) {
+	t.mu.Lock()
 	n, ok := t.nodes[to]
+	isBlocked := t.blocked[to]
+	t.mu.Unlock()
+
+	if isBlocked {
+		return nil, errors.New("fakeTransport: node " + to + " is unreachable")
+	}
 	if !ok {
 		return nil, errors.New("fakeTransport: unknown node " + to)
 	}
 	switch r := rpc.(type) {
 	case RequestVoteArgs:
 		return n.HandleRequestVote(r), nil
+	case AppendEntriesArgs:
+		return n.HandleAppendEntries(r), nil
 	default:
 		return nil, errors.New("fakeTransport: unsupported rpc")
 	}

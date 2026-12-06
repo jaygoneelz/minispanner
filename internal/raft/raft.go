@@ -3,6 +3,7 @@ package raft
 
 import (
 	"math/rand"
+	"sort"
 	"sync"
 	"time"
 )
@@ -54,8 +55,24 @@ type RequestVoteReply struct {
 	VoteGranted bool
 }
 
-// RaftNode is one node in a Raft cluster. It currently implements leader
-// election only; log replication and persistence come later.
+// AppendEntriesArgs is the AppendEntries RPC's arguments.
+type AppendEntriesArgs struct {
+	Term         uint64
+	LeaderID     string
+	PrevLogIndex uint64
+	PrevLogTerm  uint64
+	Entries      []LogEntry
+	LeaderCommit uint64
+}
+
+// AppendEntriesReply is the AppendEntries RPC's reply.
+type AppendEntriesReply struct {
+	Term    uint64
+	Success bool
+}
+
+// RaftNode is one node in a Raft cluster, implementing leader election and
+// log replication.
 type RaftNode struct {
 	id        string
 	peers     []string
@@ -66,11 +83,15 @@ type RaftNode struct {
 	votedFor    string
 	role        Role
 
-	// lastLogIndex/lastLogTerm describe this node's log tail. There is no
-	// log yet, so they stay at their zero values until a later task wires
-	// them up to real log storage.
-	lastLogIndex uint64
-	lastLogTerm  uint64
+	log         *raftLog
+	commitIndex uint64
+	lastApplied uint64
+	onCommit    func(LogEntry)
+
+	// nextIndex/matchIndex are leader-only state, reinitialized whenever
+	// this node becomes leader.
+	nextIndex  map[string]uint64
+	matchIndex map[string]uint64
 
 	started  bool
 	resetCh  chan struct{}
@@ -85,9 +106,19 @@ func NewRaftNode(id string, peers []string, transport Transport) *RaftNode {
 		peers:     peers,
 		transport: transport,
 		role:      Follower,
+		log:       newRaftLog(),
 		resetCh:   make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 	}
+}
+
+// OnCommit registers fn to be called, in log order, for every entry that
+// becomes committed. It is not safe to call concurrently with the node
+// committing entries; register it before Start.
+func (n *RaftNode) OnCommit(fn func(LogEntry)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.onCommit = fn
 }
 
 // CurrentTerm returns the node's current term.
@@ -172,8 +203,8 @@ func (n *RaftNode) startElection() {
 	n.currentTerm++
 	term := n.currentTerm
 	n.votedFor = n.id
-	lastLogIndex := n.lastLogIndex
-	lastLogTerm := n.lastLogTerm
+	lastLogIndex := n.log.lastIndex()
+	lastLogTerm := n.log.lastTerm()
 	peers := append([]string(nil), n.peers...)
 	n.mu.Unlock()
 
@@ -184,7 +215,7 @@ func (n *RaftNode) startElection() {
 	if votes >= majority {
 		n.mu.Lock()
 		if n.role == Candidate && n.currentTerm == term {
-			n.role = Leader
+			n.becomeLeaderLocked()
 		}
 		n.mu.Unlock()
 		return
@@ -227,12 +258,25 @@ func (n *RaftNode) startElection() {
 			if reply.VoteGranted {
 				votes++
 				if votes >= majority {
-					n.role = Leader
+					n.becomeLeaderLocked()
 				}
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// becomeLeaderLocked transitions the node to Leader and resets per-peer
+// replication state. The caller must hold n.mu.
+func (n *RaftNode) becomeLeaderLocked() {
+	n.role = Leader
+	n.nextIndex = make(map[string]uint64, len(n.peers))
+	n.matchIndex = make(map[string]uint64, len(n.peers))
+	next := n.log.lastIndex() + 1
+	for _, p := range n.peers {
+		n.nextIndex[p] = next
+		n.matchIndex[p] = 0
+	}
 }
 
 // HandleRequestVote handles an incoming RequestVote RPC.
@@ -252,8 +296,10 @@ func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 
 	reply := RequestVoteReply{Term: n.currentTerm}
 
-	logUpToDate := args.LastLogTerm > n.lastLogTerm ||
-		(args.LastLogTerm == n.lastLogTerm && args.LastLogIndex >= n.lastLogIndex)
+	lastLogTerm := n.log.lastTerm()
+	lastLogIndex := n.log.lastIndex()
+	logUpToDate := args.LastLogTerm > lastLogTerm ||
+		(args.LastLogTerm == lastLogTerm && args.LastLogIndex >= lastLogIndex)
 
 	if (n.votedFor == "" || n.votedFor == args.CandidateID) && logUpToDate {
 		n.votedFor = args.CandidateID
@@ -262,4 +308,248 @@ func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 	}
 
 	return reply
+}
+
+// Propose appends command to the leader's log and attempts to replicate it
+// to every peer, waiting for all replication attempts in this round to
+// finish before returning. It returns isLeader=false (and zero index/term)
+// if this node is not currently the leader.
+//
+// A successful return does not by itself mean the entry is committed: the
+// caller (or a later round of replication) learns that by observing the
+// OnCommit callback fire for this index, or by checking commit state.
+func (n *RaftNode) Propose(command []byte) (index uint64, term uint64, isLeader bool) {
+	n.mu.Lock()
+	if n.role != Leader {
+		n.mu.Unlock()
+		return 0, 0, false
+	}
+	term = n.currentTerm
+	index = n.log.lastIndex() + 1
+	n.log.append(LogEntry{Term: term, Index: index, Command: command})
+	peers := append([]string(nil), n.peers...)
+	n.mu.Unlock()
+
+	n.broadcastToPeers(peers, term)
+
+	return index, term, true
+}
+
+// replicateToPeer sends AppendEntries to peer, retrying with a
+// decremented nextIndex on a log-mismatch rejection until it succeeds, the
+// peer reports a higher term, or this node is no longer the leader of
+// term. On success it updates matchIndex/nextIndex for peer and attempts
+// to advance the commit index.
+func (n *RaftNode) replicateToPeer(peer string, term uint64) {
+	for {
+		n.mu.Lock()
+		if n.role != Leader || n.currentTerm != term {
+			n.mu.Unlock()
+			return
+		}
+		ni := n.nextIndex[peer]
+		if ni == 0 {
+			ni = 1
+		}
+		prevIndex := ni - 1
+		prevTerm, _ := n.log.termAt(prevIndex)
+		entries := n.log.entriesFrom(ni)
+		args := AppendEntriesArgs{
+			Term:         term,
+			LeaderID:     n.id,
+			PrevLogIndex: prevIndex,
+			PrevLogTerm:  prevTerm,
+			Entries:      entries,
+			LeaderCommit: n.commitIndex,
+		}
+		n.mu.Unlock()
+
+		resp, err := n.transport.Send(peer, args)
+		if err != nil {
+			return
+		}
+		reply, ok := resp.(AppendEntriesReply)
+		if !ok {
+			return
+		}
+
+		n.mu.Lock()
+		if reply.Term > n.currentTerm {
+			n.currentTerm = reply.Term
+			n.role = Follower
+			n.votedFor = ""
+			n.mu.Unlock()
+			return
+		}
+		if n.role != Leader || n.currentTerm != term {
+			n.mu.Unlock()
+			return
+		}
+
+		if reply.Success {
+			newMatch := prevIndex + uint64(len(entries))
+			if newMatch > n.matchIndex[peer] {
+				n.matchIndex[peer] = newMatch
+			}
+			n.nextIndex[peer] = newMatch + 1
+			n.mu.Unlock()
+			n.maybeAdvanceCommit(term)
+			return
+		}
+
+		// Log mismatch: back off one index and retry.
+		if n.nextIndex[peer] > 1 {
+			n.nextIndex[peer]--
+		}
+		n.mu.Unlock()
+	}
+}
+
+// maybeAdvanceCommit recomputes the commit index from matchIndex, per
+// Raft's commitment rule: commitIndex may advance to N only if a majority
+// of nodes (including the leader itself) have replicated up to N, and the
+// entry at N was created in the leader's current term (this is what
+// prevents a leader from committing, and thus exposing, an entry from an
+// earlier term before it is safely implied by a current-term commit).
+// Newly committed entries are applied, in order, via the OnCommit
+// callback.
+func (n *RaftNode) maybeAdvanceCommit(term uint64) {
+	n.mu.Lock()
+	if n.role != Leader || n.currentTerm != term {
+		n.mu.Unlock()
+		return
+	}
+
+	matched := make([]uint64, 0, len(n.peers)+1)
+	matched = append(matched, n.log.lastIndex()) // the leader always matches its own log
+	for _, p := range n.peers {
+		matched = append(matched, n.matchIndex[p])
+	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i] > matched[j] })
+	majority := len(matched)/2 + 1
+	N := matched[majority-1]
+
+	if N <= n.commitIndex {
+		n.mu.Unlock()
+		return
+	}
+	entryTerm, ok := n.log.termAt(N)
+	if !ok || entryTerm != n.currentTerm {
+		n.mu.Unlock()
+		return
+	}
+
+	toApply := n.collectToApplyLocked(N)
+	n.commitIndex = N
+	n.lastApplied = N
+	onCommit := n.onCommit
+	peers := append([]string(nil), n.peers...)
+	n.mu.Unlock()
+
+	n.applyEntries(onCommit, toApply)
+
+	// Followers only learn the new commit index via LeaderCommit on a
+	// later AppendEntries. Push one now so they apply the entry promptly
+	// instead of waiting for the next unrelated Propose or heartbeat.
+	n.broadcastToPeers(peers, term)
+}
+
+// broadcastToPeers runs replicateToPeer against every peer concurrently
+// and waits for all of them to finish (or give up).
+func (n *RaftNode) broadcastToPeers(peers []string, term uint64) {
+	var wg sync.WaitGroup
+	for _, peer := range peers {
+		peer := peer
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n.replicateToPeer(peer, term)
+		}()
+	}
+	wg.Wait()
+}
+
+// collectToApplyLocked returns the entries strictly after lastApplied up
+// to and including upTo. The caller must hold n.mu.
+func (n *RaftNode) collectToApplyLocked(upTo uint64) []LogEntry {
+	if upTo <= n.lastApplied {
+		return nil
+	}
+	entries := n.log.entriesFrom(n.lastApplied + 1)
+	count := upTo - n.lastApplied
+	if uint64(len(entries)) > count {
+		entries = entries[:count]
+	}
+	return entries
+}
+
+func (n *RaftNode) applyEntries(onCommit func(LogEntry), entries []LogEntry) {
+	if onCommit == nil {
+		return
+	}
+	for _, e := range entries {
+		onCommit(e)
+	}
+}
+
+// HandleAppendEntries handles an incoming AppendEntries RPC: standard
+// Raft log matching (reject on PrevLogIndex/PrevLogTerm mismatch),
+// truncation of conflicting suffixes, appending new entries, and
+// advancing this node's commit index from LeaderCommit.
+func (n *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
+	n.mu.Lock()
+
+	if args.Term < n.currentTerm {
+		reply := AppendEntriesReply{Term: n.currentTerm, Success: false}
+		n.mu.Unlock()
+		return reply
+	}
+
+	if args.Term > n.currentTerm {
+		n.currentTerm = args.Term
+		n.votedFor = ""
+	}
+	n.role = Follower
+	n.signalReset()
+
+	if !n.log.matches(args.PrevLogIndex, args.PrevLogTerm) {
+		reply := AppendEntriesReply{Term: n.currentTerm, Success: false}
+		n.mu.Unlock()
+		return reply
+	}
+
+	insertIndex := args.PrevLogIndex + 1
+	for i, e := range args.Entries {
+		idx := insertIndex + uint64(i)
+		if t, ok := n.log.termAt(idx); ok {
+			if t == e.Term {
+				continue // already present and matching
+			}
+			n.log.truncateFrom(idx)
+		}
+		n.log.append(e)
+	}
+
+	lastNewIndex := args.PrevLogIndex + uint64(len(args.Entries))
+
+	var toApply []LogEntry
+	if args.LeaderCommit > n.commitIndex {
+		newCommit := args.LeaderCommit
+		if lastNewIndex < newCommit {
+			newCommit = lastNewIndex
+		}
+		if newCommit > n.commitIndex {
+			toApply = n.collectToApplyLocked(newCommit)
+			n.commitIndex = newCommit
+			n.lastApplied = newCommit
+		}
+	}
+
+	term := n.currentTerm
+	onCommit := n.onCommit
+	n.mu.Unlock()
+
+	n.applyEntries(onCommit, toApply)
+
+	return AppendEntriesReply{Term: term, Success: true}
 }
