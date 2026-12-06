@@ -180,14 +180,31 @@ artifacts that are shown live in the dashboard and cited in the README:
    in the same term," "a committed entry is never lost or reordered"),
    checked exhaustively by TLC against small configurations. This
    verifies the *design*, independent of implementation bugs.
-2. **Jepsen's Elle, run against real execution histories** — the chaos
-   harness logs every operation and its real-time ordering during a
-   test run (including runs with injected partitions and clock skew);
+2. **Jepsen's Elle, run against real execution histories, in CI** — the
+   chaos harness logs every operation and its real-time ordering during
+   a test run (including runs with injected partitions and clock skew);
    that history is fed into Elle (used as-is, a small Go <-> Clojure/JVM
    integration harness translates histories into Elle's expected
    format) to check single-key consistency. This verifies the real
    implementation's behavior under real injected faults, graded by a
    tool this project did not write.
+
+Both checks run as CI steps against every commit, not live inside the
+deployed service. This matters operationally, not just stylistically:
+bundling a JVM into the production container to shell out to Elle on
+demand would add meaningful image size, memory, and cold-start cost that
+the free-tier deployment (Section 7) isn't sized for, and it conflates
+two genuinely different things — the interactive demo (a visitor
+triggering a real partition and watching the live cluster degrade and
+recover) and correctness verification (inherently a batch operation,
+which is also how real Jepsen reports work). CI writes a small JSON
+report (commit SHA, operation count, partitions injected, violations
+found) that the deployed dashboard reads and displays statically. The
+interactive "inject partition" control in the dashboard is unaffected —
+visitors still get the live, real-time demo — it simply isn't what's
+being Elle-checked in that moment. "Every commit is formally verified"
+is both a more honest and a stronger claim than "verified whenever
+someone happens to click a button."
 
 No bespoke, self-written linearizability checker is built — that was
 considered and explicitly rejected as a scope risk (general linearizability
