@@ -3,6 +3,7 @@ package raft
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestAppendEntries_RejectsOnLogMismatch(t *testing.T) {
@@ -214,5 +215,89 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 	}
 	if !sawNoop {
 		t.Fatalf("expected the new leader's own entry to also commit, got %+v", committed)
+	}
+}
+
+// TestOnCommit_ConcurrentCommitAdvances_DeliveredInOrder guards against a
+// specific concurrency bug: two commit-advancing events racing each other
+// (here, two overlapping AppendEntries deliveries to the same follower)
+// must never deliver entries to OnCommit out of index order, even if the
+// callback for an earlier entry happens to run slowly.
+func TestOnCommit_ConcurrentCommitAdvances_DeliveredInOrder(t *testing.T) {
+	n := NewRaftNode("F", nil, newFakeTransport())
+
+	// Seed index 1 into the follower's log without committing it yet.
+	seed := n.HandleAppendEntries(AppendEntriesArgs{
+		Term:         1,
+		LeaderID:     "L",
+		PrevLogIndex: 0,
+		PrevLogTerm:  0,
+		Entries:      []LogEntry{{Term: 1, Index: 1, Command: []byte("e1")}},
+		LeaderCommit: 0,
+	})
+	if !seed.Success {
+		t.Fatalf("expected seed append to succeed, got %+v", seed)
+	}
+
+	var mu sync.Mutex
+	var order []uint64
+	n.OnCommit(func(e LogEntry) {
+		// Make the callback for the earlier entry slow, so that without
+		// serialization a faster-delivered later entry would overtake it.
+		if string(e.Command) == "e1" {
+			time.Sleep(50 * time.Millisecond)
+		}
+		mu.Lock()
+		order = append(order, e.Index)
+		mu.Unlock()
+	})
+
+	entry2 := LogEntry{Term: 1, Index: 2, Command: []byte("e2")}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Round A: a heartbeat-style AppendEntries that only advances
+	// LeaderCommit to cover index 1 (no new entries).
+	go func() {
+		defer wg.Done()
+		n.HandleAppendEntries(AppendEntriesArgs{
+			Term:         1,
+			LeaderID:     "L",
+			PrevLogIndex: 1,
+			PrevLogTerm:  1,
+			Entries:      nil,
+			LeaderCommit: 1,
+		})
+	}()
+
+	// Round B: appends index 2 and commits up through it. This races
+	// directly against round A's commit-and-apply of index 1.
+	go func() {
+		defer wg.Done()
+		n.HandleAppendEntries(AppendEntriesArgs{
+			Term:         1,
+			LeaderID:     "L",
+			PrevLogIndex: 1,
+			PrevLogTerm:  1,
+			Entries:      []LogEntry{entry2},
+			LeaderCommit: 2,
+		})
+	}()
+
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 1; i < len(order); i++ {
+		if order[i] <= order[i-1] {
+			t.Fatalf("expected OnCommit indices strictly increasing, got %v", order)
+		}
+	}
+	if len(order) == 0 {
+		t.Fatalf("expected at least one commit callback to fire")
+	}
+	if order[len(order)-1] != 2 {
+		t.Fatalf("expected index 2 to eventually be committed, got %v", order)
 	}
 }

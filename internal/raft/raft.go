@@ -88,6 +88,17 @@ type RaftNode struct {
 	lastApplied uint64
 	onCommit    func(LogEntry)
 
+	// applyMu serializes applyUpTo end-to-end (bookkeeping *and* the
+	// OnCommit callback invocations), so that commit-advancing events
+	// racing each other (concurrent Propose calls on a leader, or
+	// overlapping AppendEntries deliveries on a follower) can never
+	// deliver entries to OnCommit out of index order. n.mu alone is not
+	// enough for this: it serializes the index bookkeeping, but releasing
+	// it before invoking the callback (required, since the callback must
+	// not run with the node's own lock held) leaves the callback
+	// invocations themselves free to interleave.
+	applyMu sync.Mutex
+
 	// nextIndex/matchIndex are leader-only state, reinitialized whenever
 	// this node becomes leader.
 	nextIndex  map[string]uint64
@@ -439,14 +450,11 @@ func (n *RaftNode) maybeAdvanceCommit(term uint64) {
 		return
 	}
 
-	toApply := n.collectToApplyLocked(N)
 	n.commitIndex = N
-	n.lastApplied = N
-	onCommit := n.onCommit
 	peers := append([]string(nil), n.peers...)
 	n.mu.Unlock()
 
-	n.applyEntries(onCommit, toApply)
+	n.applyUpTo(N)
 
 	// Followers only learn the new commit index via LeaderCommit on a
 	// later AppendEntries. Push one now so they apply the entry promptly
@@ -483,7 +491,30 @@ func (n *RaftNode) collectToApplyLocked(upTo uint64) []LogEntry {
 	return entries
 }
 
-func (n *RaftNode) applyEntries(onCommit func(LogEntry), entries []LogEntry) {
+// applyUpTo advances lastApplied to upTo (if it isn't already there or
+// past it) and invokes the OnCommit callback, in increasing index order,
+// for every newly-applied entry. The whole operation — reading the
+// current lastApplied, computing the entries to deliver, advancing
+// lastApplied, and running the callback for each entry — happens under
+// applyMu, so at most one call to applyUpTo is ever doing this at a time
+// across the whole node. That is what guarantees OnCommit never observes
+// entries out of index order, even when two commit-advancing events (two
+// concurrent Propose calls on a leader, or two overlapping AppendEntries
+// deliveries on a follower) race each other to call it.
+func (n *RaftNode) applyUpTo(upTo uint64) {
+	n.applyMu.Lock()
+	defer n.applyMu.Unlock()
+
+	n.mu.Lock()
+	if upTo <= n.lastApplied {
+		n.mu.Unlock()
+		return
+	}
+	entries := n.collectToApplyLocked(upTo)
+	n.lastApplied = upTo
+	onCommit := n.onCommit
+	n.mu.Unlock()
+
 	if onCommit == nil {
 		return
 	}
@@ -532,24 +563,25 @@ func (n *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRepl
 
 	lastNewIndex := args.PrevLogIndex + uint64(len(args.Entries))
 
-	var toApply []LogEntry
+	newCommit := uint64(0)
 	if args.LeaderCommit > n.commitIndex {
-		newCommit := args.LeaderCommit
+		newCommit = args.LeaderCommit
 		if lastNewIndex < newCommit {
 			newCommit = lastNewIndex
 		}
 		if newCommit > n.commitIndex {
-			toApply = n.collectToApplyLocked(newCommit)
 			n.commitIndex = newCommit
-			n.lastApplied = newCommit
+		} else {
+			newCommit = 0
 		}
 	}
 
 	term := n.currentTerm
-	onCommit := n.onCommit
 	n.mu.Unlock()
 
-	n.applyEntries(onCommit, toApply)
+	if newCommit > 0 {
+		n.applyUpTo(newCommit)
+	}
 
 	return AppendEntriesReply{Term: term, Success: true}
 }
