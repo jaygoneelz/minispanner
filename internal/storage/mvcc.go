@@ -36,8 +36,9 @@ type version struct {
 // the latest version committed at or before it; writes only ever append a
 // new version and never mutate or remove an existing one.
 type MVCCStore struct {
-	mu   sync.RWMutex
-	data map[string][]version
+	mu       sync.RWMutex
+	data     map[string][]version
+	safeTime time.Time
 }
 
 // NewMVCCStore returns an empty MVCCStore.
@@ -104,6 +105,36 @@ func (s *MVCCStore) Apply(entry raft.LogEntry) {
 		return
 	}
 	s.Put(cmd.Key, cmd.Value, cmd.CommitTS)
+
+	s.mu.Lock()
+	if cmd.CommitTS.After(s.safeTime) {
+		s.safeTime = cmd.CommitTS
+	}
+	s.mu.Unlock()
+}
+
+// SafeTime returns the commit timestamp of the most recently applied entry:
+// the latest timestamp this replica is certain it has fully applied. A read
+// as-of any timestamp at or before SafeTime is guaranteed to observe every
+// write this replica has committed up to that point.
+func (s *MVCCStore) SafeTime() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.safeTime
+}
+
+// GetIfSafe returns the value of key as of asOf, refusing the read if asOf
+// is ahead of this replica's safe time: serving it would risk missing a
+// write that has already committed elsewhere but not yet reached this
+// replica. safe is false whenever asOf is after SafeTime(), in which case
+// value and found carry no meaning (no value is returned as if it were
+// current). Otherwise GetIfSafe delegates to Get.
+func (s *MVCCStore) GetIfSafe(key string, asOf time.Time) (value []byte, found, safe bool) {
+	if asOf.After(s.SafeTime()) {
+		return nil, false, false
+	}
+	value, found = s.Get(key, asOf)
+	return value, found, true
 }
 
 // EncodePutCommand encodes a Put operation into the gob-encoded form Apply
