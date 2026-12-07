@@ -447,6 +447,12 @@ func (n *RaftNode) replicateToPeer(peer string, term uint64) {
 // earlier term before it is safely implied by a current-term commit).
 // Newly committed entries are applied, in order, via the OnCommit
 // callback.
+// TODO: maybeAdvanceCommit is only ever invoked from replicateToPeer, once
+// per peer reply. A leader with zero peers (a lone, peer-less node) has
+// nothing to call replicateToPeer for, so it never calls this and can never
+// advance its commit index, even though it trivially holds a majority (of
+// one) by itself. Tests work around this today by running a 2-node cluster
+// instead of a single node. See internal/txn Task 10 review notes.
 func (n *RaftNode) maybeAdvanceCommit(term uint64) {
 	n.mu.Lock()
 	if n.role != Leader || n.currentTerm != term {

@@ -152,6 +152,73 @@ func TestExecute_BlindMultiKeyWrite(t *testing.T) {
 	}
 }
 
+// TestOnCommit_StaleCommitAfterTimeout_DoesNotFalselyConfirmLaterCall is the
+// regression test for the stale/cross-wired commit signal bug: Execute's 5s
+// timeout path used to return without clearing Coordinator.pending, so a
+// later Execute call that took pending over could be falsely confirmed by
+// an earlier call's long-delayed commit arriving after the timeout. This
+// test reproduces the race directly, at the Coordinator's internal level,
+// rather than trying to time a real 5s timeout: it constructs the exact
+// sequence onCommit must handle correctly — call #1's pendingWait timing
+// out and being cleared, call #2 taking pending over with its own seq, and
+// then call #1's entry finally committing — and asserts call #2's done
+// channel is not signaled by it, while still being signaled by its own
+// matching commit.
+func TestOnCommit_StaleCommitAfterTimeout_DoesNotFalselyConfirmLaterCall(t *testing.T) {
+	coord := newLeaderCoordinator(t)
+
+	// Call #1 proposes (seq 1) and registers its wait.
+	done1 := make(chan raft.LogEntry, 1)
+	pw1 := &pendingWait{seq: 1, ch: done1}
+	coord.pendingMu.Lock()
+	coord.pending = pw1
+	coord.pendingMu.Unlock()
+
+	// Call #1 times out: Execute's timeout path clears pending, since
+	// nothing has taken it over yet.
+	coord.pendingMu.Lock()
+	if coord.pending == pw1 {
+		coord.pending = nil
+	}
+	coord.pendingMu.Unlock()
+
+	// Call #2 starts afterward and takes pending over with its own seq.
+	done2 := make(chan raft.LogEntry, 1)
+	pw2 := &pendingWait{seq: 2, ch: done2}
+	coord.pendingMu.Lock()
+	coord.pending = pw2
+	coord.pendingMu.Unlock()
+
+	// Call #1's long-delayed entry (seq 1) now finally commits. It must
+	// not be mistaken for call #2's commit.
+	stalePayload, err := encodeTxnCommand(map[string][]byte{"stale": []byte("v1")}, time.Now(), 1)
+	if err != nil {
+		t.Fatalf("encodeTxnCommand: %v", err)
+	}
+	coord.onCommit(raft.LogEntry{Term: 1, Index: 999, Command: stalePayload})
+
+	select {
+	case <-done2:
+		t.Fatalf("call #2 was falsely confirmed by call #1's stale, late commit")
+	case <-time.After(100 * time.Millisecond):
+		// Expected: no signal delivered to call #2 by the stale commit.
+	}
+
+	// Call #2's own matching commit (seq 2) must still confirm it.
+	realPayload, err := encodeTxnCommand(map[string][]byte{"real": []byte("v2")}, time.Now(), 2)
+	if err != nil {
+		t.Fatalf("encodeTxnCommand: %v", err)
+	}
+	coord.onCommit(raft.LogEntry{Term: 1, Index: 1000, Command: realPayload})
+
+	select {
+	case <-done2:
+		// Expected: call #2 is confirmed by its own commit.
+	case <-time.After(time.Second):
+		t.Fatalf("call #2 was never confirmed by its own matching commit")
+	}
+}
+
 // TestExecute_SerializesProposeOrder checks that Execute calls that overlap
 // in time still propose (and thus commit) in a well-defined, one-at-a-time
 // order rather than interleaving: each of several goroutines appends a

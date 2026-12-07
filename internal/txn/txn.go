@@ -61,22 +61,30 @@ type TxnResult struct {
 type txnCommand struct {
 	Writes   map[string][]byte
 	CommitTS time.Time
+
+	// Seq is the Coordinator-assigned sequence number of the Execute call
+	// that produced this command. It lets onCommit tell which waiting
+	// Execute call (if any) a committed entry actually belongs to, instead
+	// of assuming it belongs to whichever call happens to be in
+	// Coordinator.pending when the commit arrives. See pendingWait and
+	// onCommit.
+	Seq uint64
 }
 
-func encodeTxnCommand(writes map[string][]byte, commitTS time.Time) ([]byte, error) {
+func encodeTxnCommand(writes map[string][]byte, commitTS time.Time, seq uint64) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(txnCommand{Writes: writes, CommitTS: commitTS}); err != nil {
+	if err := gob.NewEncoder(&buf).Encode(txnCommand{Writes: writes, CommitTS: commitTS, Seq: seq}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-func decodeTxnCommand(command []byte) (writes map[string][]byte, commitTS time.Time, err error) {
+func decodeTxnCommand(command []byte) (writes map[string][]byte, commitTS time.Time, seq uint64, err error) {
 	var cmd txnCommand
 	if err := gob.NewDecoder(bytes.NewReader(command)).Decode(&cmd); err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, 0, err
 	}
-	return cmd.Writes, cmd.CommitTS, nil
+	return cmd.Writes, cmd.CommitTS, cmd.Seq, nil
 }
 
 // Coordinator executes multi-key transactions against a single Raft group
@@ -105,15 +113,33 @@ func decodeTxnCommand(command []byte) (writes map[string][]byte, commitTS time.T
 //     callback (onCommit below), which both applies the committed
 //     write-set to the MVCCStore and signals completion. Because execMu
 //     guarantees at most one Execute call has an outstanding Propose at a
-//     time on this Coordinator, a single "pending" completion channel
-//     (rather than a map keyed by log index) is sufficient: every commit
-//     this Coordinator's node observes belongs to the one Execute call
-//     currently waiting for it, and Raft delivers commits to OnCommit in
-//     log order, so there is never more than one live waiter to confuse.
-//     The pending channel is registered *before* Propose is called,
-//     since — especially in a small, fast in-process cluster — the
-//     commit (and so the OnCommit callback) can complete before Propose
-//     itself returns.
+//     time on this Coordinator, a single "pending" completion slot
+//     (rather than a map keyed by log index) is sufficient to track who is
+//     currently waiting. The pending channel is registered *before*
+//     Propose is called, since — especially in a small, fast in-process
+//     cluster — the commit (and so the OnCommit callback) can complete
+//     before Propose itself returns.
+//
+//     execMu only serializes the *start* of each Execute call relative to
+//     the next one's read+compute+propose step; it does not bound how
+//     long a proposed entry can take to actually commit. In particular,
+//     Execute's own wait for commit has a 5s timeout, and on timeout it
+//     returns (releasing execMu) without knowing whether its proposal will
+//     ever commit. If it simply left `pending` pointing at its own
+//     channel, a later Execute call would overwrite `pending` with its
+//     own, and if the *first* call's entry then committed — arbitrarily
+//     later, long after both calls have moved on — onCommit would
+//     deliver that stale commit into whatever channel `pending` currently
+//     holds, falsely confirming a completely unrelated Execute call that
+//     never actually got its own write committed. Clearing `pending` on
+//     timeout (mirroring the not-leader path) narrows this but does not
+//     close it: the stale commit can still arrive *after* a second call
+//     has already taken `pending` over. So each registered wait also
+//     carries the Seq of the specific txnCommand it is waiting for
+//     (pendingWait below), and onCommit only ever signals a wait whose Seq
+//     matches the committed entry's decoded Seq — a late/wrong-identity
+//     commit for a different call is detected and dropped instead of
+//     being trusted.
 //
 //  3. commit.CommitWaitWrite (Task 8) is not used here: that helper waits
 //     out TrueTime uncertainty so a commit timestamp is safe to treat as
@@ -131,13 +157,29 @@ type Coordinator struct {
 	// above.
 	execMu sync.Mutex
 
-	// pending is the completion channel for the one Execute call
-	// currently waiting on its own Propose to commit, if any. It is
-	// guarded by pendingMu rather than execMu because it is written from
-	// Execute's goroutine but signaled from onCommit, which Raft may
-	// invoke on a different goroutine.
+	// pending describes the one Execute call currently waiting on its own
+	// Propose to commit, if any. It is guarded by pendingMu rather than
+	// execMu because it is written from Execute's goroutine but read and
+	// cleared from onCommit, which Raft may invoke on a different
+	// goroutine.
 	pendingMu sync.Mutex
-	pending   chan raft.LogEntry
+	pending   *pendingWait
+
+	// nextSeq assigns each Execute call's txnCommand a unique, increasing
+	// sequence number (pendingWait.seq / txnCommand.Seq). It is only ever
+	// read or incremented while execMu is held, so it needs no separate
+	// lock.
+	nextSeq uint64
+}
+
+// pendingWait is the Execute call currently waiting for its own proposed
+// command to commit: ch is the channel onCommit signals on a match, and seq
+// is the txnCommand.Seq that identifies exactly which call's command this
+// is. onCommit must check seq before signaling ch, rather than assuming
+// whatever is in Coordinator.pending belongs to the commit it just saw.
+type pendingWait struct {
+	seq uint64
+	ch  chan raft.LogEntry
 }
 
 // NewCoordinator creates a Coordinator that proposes through node and
@@ -154,10 +196,15 @@ func NewCoordinator(node *raft.RaftNode, store *storage.MVCCStore) *Coordinator 
 }
 
 // onCommit is the RaftNode's OnCommit callback: it decodes entry.Command as
-// a txnCommand, applies its write-set to the MVCCStore, and signals the one
-// Execute call waiting for this commit, if any.
+// a txnCommand, applies its write-set to the MVCCStore, and — only if
+// c.pending is currently waiting for exactly this command's Seq — signals
+// that Execute call. A commit whose Seq does not match the current
+// c.pending (e.g. a late commit for a call that already timed out and was
+// superseded by a later one) is applied to the store like any other commit,
+// but is not treated as confirmation of whatever call happens to be
+// pending now.
 func (c *Coordinator) onCommit(entry raft.LogEntry) {
-	writes, commitTS, err := decodeTxnCommand(entry.Command)
+	writes, commitTS, seq, err := decodeTxnCommand(entry.Command)
 	if err == nil {
 		for key, value := range writes {
 			c.store.Put(key, value, commitTS)
@@ -165,8 +212,11 @@ func (c *Coordinator) onCommit(entry raft.LogEntry) {
 	}
 
 	c.pendingMu.Lock()
-	ch := c.pending
-	c.pending = nil
+	var ch chan raft.LogEntry
+	if err == nil && c.pending != nil && c.pending.seq == seq {
+		ch = c.pending.ch
+		c.pending = nil
+	}
 	c.pendingMu.Unlock()
 
 	if ch != nil {
@@ -204,20 +254,24 @@ func (c *Coordinator) Execute(req TxnRequest) (TxnResult, error) {
 		commitTS = asOf.Add(time.Nanosecond)
 	}
 
-	payload, err := encodeTxnCommand(writes, commitTS)
+	c.nextSeq++
+	seq := c.nextSeq
+
+	payload, err := encodeTxnCommand(writes, commitTS, seq)
 	if err != nil {
 		return TxnResult{}, fmt.Errorf("txn: encoding command: %w", err)
 	}
 
 	done := make(chan raft.LogEntry, 1)
+	pw := &pendingWait{seq: seq, ch: done}
 	c.pendingMu.Lock()
-	c.pending = done
+	c.pending = pw
 	c.pendingMu.Unlock()
 
 	index, _, isLeader := c.node.Propose(payload)
 	if !isLeader {
 		c.pendingMu.Lock()
-		if c.pending == done {
+		if c.pending == pw {
 			c.pending = nil
 		}
 		c.pendingMu.Unlock()
@@ -226,10 +280,23 @@ func (c *Coordinator) Execute(req TxnRequest) (TxnResult, error) {
 
 	select {
 	case <-done:
-		// Commit observed: execMu guarantees this Coordinator never has
-		// more than one outstanding Propose, so this is necessarily the
-		// commit of the entry just proposed at index.
+		// Commit observed: onCommit only signals done after matching this
+		// call's Seq against the committed entry's decoded Seq, so this is
+		// necessarily the commit of the entry just proposed at index, not
+		// some other call's stale or unrelated commit.
 	case <-time.After(5 * time.Second):
+		// This call is giving up on waiting, but its proposed entry may
+		// still commit later. Clear pending only if it is still this
+		// call's own wait (nothing has taken it over yet) so a later
+		// Execute call gets a clean slot; either way, once this call's
+		// entry does eventually commit, onCommit's Seq check (not this
+		// clear) is what prevents it from being mistaken for some other,
+		// later call's commit.
+		c.pendingMu.Lock()
+		if c.pending == pw {
+			c.pending = nil
+		}
+		c.pendingMu.Unlock()
 		return TxnResult{}, fmt.Errorf("txn: timed out waiting for log index %d to commit", index)
 	}
 
