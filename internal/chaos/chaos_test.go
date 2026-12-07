@@ -68,10 +68,36 @@ func TestInjectSkew_WidensClockUncertainty(t *testing.T) {
 	h := NewHarness(transport)
 	clock := truetime.NewClock()
 
-	h.InjectSkew("A", clock, 200*time.Millisecond)
+	h.InjectSkew(clock, 200*time.Millisecond)
 
 	earliest, latest := clock.Now()
 	if got := latest.Sub(earliest); got != 400*time.Millisecond {
 		t.Fatalf("expected uncertainty window of 400ms (±200ms), got %v", got)
 	}
+}
+
+// TestInjectSkew_AutoRevertsAfterDuration is the regression test for Review
+// Focus finding I4: InjectSkew used to widen uncertainty permanently, so a
+// single call (e.g. one click of the dashboard's Skew button) slowed every
+// future commit-wait on that clock forever, with no way back short of a
+// process restart.
+func TestInjectSkew_AutoRevertsAfterDuration(t *testing.T) {
+	_, transport := newTestCluster("A")
+	h := NewHarness(transport)
+	clock := truetime.NewClock()
+	clock.SetUncertainty(5 * time.Millisecond)
+
+	h.InjectSkew(clock, 50*time.Millisecond)
+	if got := clock.Uncertainty(); got != 50*time.Millisecond {
+		t.Fatalf("expected uncertainty widened to 50ms immediately, got %v", got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if clock.Uncertainty() == 5*time.Millisecond {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected uncertainty to auto-revert to its prior value (5ms), still at %v", clock.Uncertainty())
 }

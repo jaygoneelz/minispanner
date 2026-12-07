@@ -7,6 +7,7 @@ package dashboard
 import (
 	"embed"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
@@ -57,11 +58,11 @@ const defaultReportPath = "report/latest.json"
 //     nothing upstream of this task hands DashboardServer a store any other
 //     way.
 //   - clocks map[string]*truetime.Clock: POST /dashboard/chaos/skew calls
-//     chaos.Harness.InjectSkew(node string, clock *truetime.Clock, d
-//     time.Duration), which needs the *truetime.Clock belonging to the named
-//     node. Mirrors Task 11's Server, which added a *truetime.Clock
-//     constructor parameter for the same reason (nothing upstream produces
-//     one the server could otherwise reach).
+//     chaos.Harness.InjectSkew(clock *truetime.Clock, d time.Duration),
+//     which needs the *truetime.Clock belonging to the named node. Mirrors
+//     an earlier design precedent in this codebase (api.NewServer once
+//     took a *truetime.Clock constructor parameter for the same reason:
+//     nothing upstream produces one the server could otherwise reach).
 type DashboardServer struct {
 	nodes   map[string]*raft.RaftNode
 	stores  map[string]*storage.MVCCStore
@@ -178,9 +179,34 @@ func (s *DashboardServer) handleReport(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+// maxChaosDuration caps how long a single dashboard-triggered partition or
+// clock-skew injection can last. Without a ceiling, a caller passing a very
+// large duration string (e.g. "876000h") would partition the cluster, or
+// slow one node's commit-wait, for what is effectively forever from an
+// operator's perspective — a public, unauthenticated chaos endpoint should
+// not be able to wedge a live demo cluster that only a process restart can
+// recover from. Review Focus finding I4.
+const maxChaosDuration = 5 * time.Minute
+
+// parseChaosDuration parses a dashboard chaos-injection duration string and
+// rejects anything non-positive or longer than maxChaosDuration.
+func parseChaosDuration(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("duration must be positive, got %q", raw)
+	}
+	if d > maxChaosDuration {
+		return 0, fmt.Errorf("duration %q exceeds the maximum of %s", raw, maxChaosDuration)
+	}
+	return d, nil
+}
+
 // partitionRequest is POST /dashboard/chaos/partition's request body.
 // Duration is a Go duration string (e.g. "500ms", "2s"), parsed with
-// time.ParseDuration.
+// time.ParseDuration and capped at maxChaosDuration.
 type partitionRequest struct {
 	NodeA    string `json:"node_a"`
 	NodeB    string `json:"node_b"`
@@ -201,7 +227,7 @@ func (s *DashboardServer) handleChaosPartition(w http.ResponseWriter, r *http.Re
 		http.Error(w, "unknown node_b: "+req.NodeB, http.StatusBadRequest)
 		return
 	}
-	d, err := time.ParseDuration(req.Duration)
+	d, err := parseChaosDuration(req.Duration)
 	if err != nil {
 		http.Error(w, "invalid duration: "+err.Error(), http.StatusBadRequest)
 		return
@@ -211,9 +237,10 @@ func (s *DashboardServer) handleChaosPartition(w http.ResponseWriter, r *http.Re
 }
 
 // skewRequest is POST /dashboard/chaos/skew's request body. Duration is a Go
-// duration string, parsed with time.ParseDuration, and becomes the named
-// node's clock's new uncertainty half-width (see
-// truetime.Clock.SetUncertainty).
+// duration string, parsed with time.ParseDuration (capped at
+// maxChaosDuration), and becomes the named node's clock's new uncertainty
+// half-width (see truetime.Clock.SetUncertainty) until it auto-reverts —
+// see chaos.Harness.InjectSkew.
 type skewRequest struct {
 	Node     string `json:"node"`
 	Duration string `json:"duration"`
@@ -230,12 +257,12 @@ func (s *DashboardServer) handleChaosSkew(w http.ResponseWriter, r *http.Request
 		http.Error(w, "unknown node: "+req.Node, http.StatusBadRequest)
 		return
 	}
-	d, err := time.ParseDuration(req.Duration)
+	d, err := parseChaosDuration(req.Duration)
 	if err != nil {
 		http.Error(w, "invalid duration: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.harness.InjectSkew(req.Node, clock, d)
+	s.harness.InjectSkew(clock, d)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 

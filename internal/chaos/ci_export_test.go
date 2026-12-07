@@ -241,13 +241,19 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	doPut(rec, h, "skew-baseline", []byte("before"))
 	baselineElapsed := time.Since(baselineStart)
 
-	// Inject one clock-skew event on cluster.clock itself — the same Clock
-	// instance wired into cluster.server (via api.NewServer) and so into
-	// every PUT's commit-wait (internal/commit.CommitWaitWrite). Widening
-	// its uncertainty here genuinely slows commit-wait on real traffic,
-	// unlike widening an unconnected, throwaway Clock that no in-flight
-	// request ever reads from.
-	harness.InjectSkew(followers[0], cluster.clock, 250*time.Millisecond)
+	// Widen cluster.clock's uncertainty directly — the same Clock instance
+	// wired into cluster.server (via api.NewServer) and so into every PUT's
+	// commit-wait — rather than through harness.InjectSkew: InjectSkew now
+	// auto-reverts after its given duration (Review Focus finding I4), using
+	// that same duration as both the new uncertainty and how long it stays
+	// in effect, which would revert this skew partway through the very wait
+	// this test measures below. harness.InjectSkew's own auto-revert
+	// behavior is covered directly by internal/chaos/chaos_test.go instead;
+	// this test only needs a real, sustained widened uncertainty to prove
+	// skew genuinely slows commit-wait on real traffic (unlike widening an
+	// unconnected, throwaway Clock that no in-flight request ever reads
+	// from).
+	cluster.clock.SetUncertainty(250 * time.Millisecond)
 	skewEventsInjected := 1
 
 	// Prove the skew had a real, observable effect: commit-wait blocks until
