@@ -34,14 +34,12 @@ import (
 // enough that it doesn't make every write feel sluggish.
 const clockUncertainty = 75 * time.Millisecond
 
-// closedTimestampInterval is how often each node's Coordinator proposes a
-// closed-timestamp advance when it is leader (see
-// Coordinator.RunClosedTimestampLoop). Chosen well under the Raft election
-// timeout (150-300ms) so it never meaningfully competes with real traffic,
-// but frequent enough that an idle cluster's default GET (as_of defaulting
-// to SafeTime(), see api.Server.handleGet) never looks more than about
-// 200ms + the clock's uncertainty stale.
-const closedTimestampInterval = 200 * time.Millisecond
+// closedTimestampInterval is how often the leader's Coordinator checks
+// whether to propose a closed-timestamp advance; it skips the round if a
+// write advanced safe time within the last interval. Every advance is a log
+// entry that is persisted on every node, so this is kept to a few seconds:
+// an idle cluster grows its log by one entry per interval.
+const closedTimestampInterval = 2 * time.Second
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address for the API + dashboard")
@@ -59,10 +57,7 @@ func main() {
 	// RaftNode with a nil transport first, then hand the completed map to
 	// NewInProcessTransport, which back-fills each node's transport.
 	//
-	// Each node is loaded via raft.LoadRaftNode (not raft.NewRaftNode)
-	// against dataDir, so a previously persisted term/vote/log is actually
-	// restored on restart — closing the other half of Review Focus finding
-	// C3 (persistence was written on every operation but never read back).
+	// raft.LoadRaftNode restores any term/vote/log persisted under dataDir.
 	nodes := make(map[string]*raft.RaftNode, len(ids))
 	for _, id := range ids {
 		var peers []string
@@ -116,15 +111,9 @@ func main() {
 		n.Start()
 	}
 
-	// Each node's Coordinator periodically advances its own replica's
-	// closed timestamp (MVCCStore.safeTime) even without a real write —
-	// a no-op on any node that isn't currently leader (see
-	// Coordinator.maybeAdvanceClosedTimestamp). This is Review Focus
-	// finding C2's fix: without it, safeTime only ever moves on a real
-	// write, so GET's default as_of (this replica's own SafeTime(), see
-	// api.Server.handleGet) would go stale indefinitely on an idle cluster,
-	// and the dashboard's per-node replication-lag figure would grow
-	// unboundedly even on a healthy cluster.
+	// Keep safe time moving on an idle cluster, so default GETs and the
+	// dashboard's replication-lag figure stay current. Only the leader's
+	// loop proposes anything.
 	closedTSStop := make(chan struct{})
 	defer close(closedTSStop)
 	for _, coord := range coords {
@@ -195,12 +184,7 @@ func main() {
 	srv := &http.Server{
 		Addr:    *addr,
 		Handler: mux,
-		// Review Focus finding I4: a public HTTP server with no timeouts at
-		// all is vulnerable to a slow-client denial-of-service (a connection
-		// that opens and then sends/reads at a trickle, tying up a goroutine
-		// and a file descriptor indefinitely). These bound the worst case
-		// without affecting any real request this demo's API makes, which
-		// all complete in well under a second even under injected chaos.
+		// Bound slow clients; every real request finishes well inside these.
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  60 * time.Second,

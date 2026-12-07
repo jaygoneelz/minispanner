@@ -71,8 +71,7 @@ func decodeInt(b []byte) uint64 {
 	return binary.BigEndian.Uint64(b)
 }
 
-// TestExecute_ConcurrentOverlappingWrites_NoLostUpdate is the Review Focus
-// test for concurrent-overlapping transactions: two goroutines each run a
+// TestExecute_ConcurrentOverlappingWrites_NoLostUpdate: two goroutines each run a
 // real read-modify-write Execute() call on the same key at the same time,
 // racing against each other with no test-level mutex serializing them.
 // Correctness must come entirely from the Coordinator's own synchronization
@@ -155,24 +154,16 @@ func TestExecute_BlindMultiKeyWrite(t *testing.T) {
 	}
 }
 
-// TestOnCommit_StaleCommitAfterTimeout_DoesNotFalselyConfirmLaterCall is the
-// regression test for the stale/cross-wired commit signal bug: Execute's 5s
-// timeout path used to return without clearing Coordinator.pending, so a
-// later Execute call that took pending over could be falsely confirmed by
-// an earlier call's long-delayed commit arriving after the timeout. This
-// test reproduces the race directly, at the Coordinator's internal level,
-// rather than trying to time a real 5s timeout: it constructs the exact
-// sequence onCommit must handle correctly — call #1's pendingWait timing
-// out and being cleared, call #2 taking pending over with its own seq, and
-// then call #1's entry finally committing — and asserts call #2's done
-// channel is not signaled by it, while still being signaled by its own
-// matching commit.
+// A call that timed out may still have its entry commit later. That late
+// commit must not confirm a different call that has since taken the pending
+// slot; the later call must still be confirmed by its own commit. Driven at
+// the onCommit level to avoid waiting out a real 5s timeout.
 func TestOnCommit_StaleCommitAfterTimeout_DoesNotFalselyConfirmLaterCall(t *testing.T) {
 	coord := newLeaderCoordinator(t)
 
 	// Call #1 proposes (seq 1) and registers its wait.
 	done1 := make(chan raft.LogEntry, 1)
-	pw1 := &pendingWait{seq: 1, ch: done1}
+	pw1 := &pendingWait{seq: 1, term: 1, ch: done1}
 	coord.pendingMu.Lock()
 	coord.pending = pw1
 	coord.pendingMu.Unlock()
@@ -187,7 +178,7 @@ func TestOnCommit_StaleCommitAfterTimeout_DoesNotFalselyConfirmLaterCall(t *test
 
 	// Call #2 starts afterward and takes pending over with its own seq.
 	done2 := make(chan raft.LogEntry, 1)
-	pw2 := &pendingWait{seq: 2, ch: done2}
+	pw2 := &pendingWait{seq: 2, term: 1, ch: done2}
 	coord.pendingMu.Lock()
 	coord.pending = pw2
 	coord.pendingMu.Unlock()

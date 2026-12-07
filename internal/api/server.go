@@ -13,34 +13,9 @@ import (
 )
 
 // Server implements the HTTP+JSON client API on top of a single Raft group.
-//
-// PUT goes through the Coordinator, not a direct Apply: RaftNode exposes
-// only a single OnCommit callback slot, and txn.NewCoordinator claims that
-// slot for its own command decoding/apply/signaling the moment coord is
-// constructed — before NewServer ever runs. An earlier version of this
-// handler proposed a storage.EncodePutCommand-encoded entry through node
-// directly and then called store.Apply on it itself, synchronously, from
-// the HTTP handler's own goroutine, once commit-wait confirmed the propose
-// succeeded. That bypassed the Coordinator's OnCommit and Raft's
-// serialized, in-log-order commit delivery entirely: two concurrent PUTs'
-// direct-Apply calls could land out of commit order, letting
-// MVCCStore.safeTime advance past an entry that had not actually been
-// applied yet — defeating the very stale-read refusal GetIfSafe exists to
-// provide. It also relied on the Coordinator silently no-op'ing a command
-// shape it was never meant to decode (gob's lenient decoding leaves
-// mismatched fields zero-valued instead of erroring), rather than on any
-// real structural guarantee.
-//
-// This handler instead calls coord.ExecutePut, which assigns the commit
-// timestamp itself (TrueTime-sourced and monotonic relative to every other
-// timestamp this Coordinator has assigned — see
-// txn.Coordinator.assignCommitTSLocked), proposes the write through the
-// Coordinator's own execMu-serialized, Seq-stamped commit path, applies it
-// exclusively inside the Coordinator's single OnCommit callback (in Raft's
-// own commit order, the same path POST /txn already used), and waits out
-// commit-wait before returning. The handler never touches node.Propose,
-// store.Apply, or a *truetime.Clock directly at all — Coordinator owns the
-// whole write path, including the clock it assigns timestamps from.
+// All writes (PUT and POST /txn) go through the Coordinator, which assigns
+// commit timestamps, applies commits in Raft order, and waits out
+// commit-wait; the handlers never touch Raft or the clock directly.
 type Server struct {
 	store *storage.MVCCStore
 	coord *txn.Coordinator
@@ -120,7 +95,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 
 	commitTS, err := s.coord.ExecutePut(key, req.Value)
 	if err != nil {
-		if errors.Is(err, txn.ErrNotLeader) {
+		if errors.Is(err, txn.ErrNotLeader) || errors.Is(err, txn.ErrLeaderNotReady) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
@@ -131,35 +106,11 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, putResponse{CommitTS: commitTS})
 }
 
-// handleGet serves GET /kv/{key}?as_of=<RFC3339>. When as_of is omitted, it
-// defaults to this replica's own store.SafeTime() — the most recent
-// snapshot it can certify as fully applied — rather than wall-clock
-// time.Now().
-//
-// Defaulting to time.Now() (the original behavior) meant a GET with no
-// explicit as_of was refused with 503 far more often than a client would
-// reasonably expect: by the time any PUT's commit-wait returns, safeTime
-// (== that write's own commitTS) is already at least one clock-uncertainty
-// window behind wall-clock "now" — commit-wait only returns once wall-clock
-// time has passed commitTS + uncertainty, so "now" at any later instant,
-// including the very next request, is already further ahead still. In
-// practice this made a bare GET immediately following a PUT fail 503 every
-// time (see Review Focus finding C2), including in the CI chaos-export
-// history, where every recorded read had ok=false and Elle's check ran over
-// zero successful reads — making "zero violations" prove nothing.
-//
-// Defaulting to SafeTime() instead changes the unqualified GET's contract
-// from "the value as of this exact instant" (which a single-replica demo
-// with simulated clock uncertainty cannot serve promptly without either
-// this default or a client willing to wait) to "the most recent value this
-// replica can certify" — always honest (GetIfSafe can never refuse
-// asOf == SafeTime(), since asOf is never *after* SafeTime() in that case)
-// and, given internal/txn's periodic closed-timestamp advance
-// (Coordinator.RunClosedTimestampLoop), never more than one advance
-// interval stale even on an idle cluster. A caller that genuinely needs a
-// specific instant (e.g. read-your-writes against a precise commit_ts from
-// an earlier PUT response) still passes as_of explicitly, and still gets a
-// real 503 if that instant is ahead of what this replica has caught up to.
+// handleGet serves GET /kv/{key}?as_of=<RFC3339>. Without as_of it reads at
+// this replica's SafeTime(): the latest snapshot it can certify as fully
+// applied, which the closed-timestamp loop keeps close to wall-clock time
+// even when idle. An explicit as_of ahead of SafeTime() gets a 503 rather
+// than a possibly stale value.
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 

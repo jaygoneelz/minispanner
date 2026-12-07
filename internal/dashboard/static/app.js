@@ -5,7 +5,7 @@
 
   const STATE_POLL_MS = 300;
   const REPORT_POLL_MS = 3000;
-  const LAG_UNREACHABLE_MS = 1200; // replication_lag_ms above this reads as "not advancing"
+  const LAG_UNREACHABLE_MS = 5000; // above this, safe time is not advancing (idle advances every 2s)
   const BENCH_KEY_POOL = 16;
   const BENCH_BUCKET_MS = 500;
   const BENCH_HISTORY_BUCKETS = 60; // 30s of history at 500ms buckets

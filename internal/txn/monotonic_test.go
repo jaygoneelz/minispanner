@@ -55,19 +55,9 @@ func newLeaderCoordinatorWithUncertainty(t *testing.T, uncertainty time.Duration
 	return NewCoordinator(leader, store, clock)
 }
 
-// TestConcurrentPutsAndTxns_NoAppliedCommitTSBelowPublishedSafeTime is the
-// regression test for Review Focus finding C1: it hammers one Coordinator
-// with many concurrent ExecutePut and Execute calls (mirroring the
-// reviewer's own repro of "36-40 of 40 concurrent PUTs land with
-// commitTS < SafeTime() at apply time") and asserts the one property C1's
-// fix exists to guarantee: once store.SafeTime() has published some value
-// S, no entry that applies *after* that point is ever found to have a
-// commitTS < the safeTime that was already visible before it applied. If
-// timestamp assignment were not serialized and monotonic (the pre-fix
-// behavior — commit.CommitWaitWrite assigning from a bare clock.Now().latest
-// before execMu, and Execute using a raw time.Now()), safeTime could "look
-// backward": an out-of-order-assigned write could apply after a
-// higher-stamped one already advanced safeTime past it.
+// Many concurrent ExecutePut and Execute calls on one Coordinator: no entry
+// may apply with a commitTS below a safeTime that was already published, or
+// "safe" snapshots would change after the fact.
 func TestConcurrentPutsAndTxns_NoAppliedCommitTSBelowPublishedSafeTime(t *testing.T) {
 	coord := newLeaderCoordinatorWithUncertainty(t, 2*time.Millisecond)
 
@@ -117,13 +107,8 @@ func TestConcurrentPutsAndTxns_NoAppliedCommitTSBelowPublishedSafeTime(t *testin
 	}
 }
 
-// TestPutImmediatelyFollowedByTxn_TxnCommitTSNeverBelowPutCommitTS is the
-// direct regression test for the review's specific repro: "a PUT
-// immediately followed by a txn always lands the txn below safe time (PUT
-// timestamps are now+75ms uncertainty, txn timestamps are raw now())". With
-// both paths now assigning commit timestamps via the same
-// assignCommitTSLocked, the txn's commitTS must always be strictly after
-// the PUT's.
+// A txn issued right after a PUT must get a later commit timestamp, even
+// though the PUT's timestamp sits a full uncertainty bound ahead of now.
 func TestPutImmediatelyFollowedByTxn_TxnCommitTSNeverBelowPutCommitTS(t *testing.T) {
 	coord := newLeaderCoordinatorWithUncertainty(t, 75*time.Millisecond)
 
@@ -142,12 +127,7 @@ func TestPutImmediatelyFollowedByTxn_TxnCommitTSNeverBelowPutCommitTS(t *testing
 			t.Fatalf("iteration %d: txn commitTS %v is not after the immediately preceding PUT's commitTS %v", i, res.CommitTS, putTS)
 		}
 
-		// And the PUT's own commitTS must never have been behind safeTime
-		// at the moment it was assigned/applied — re-derive this from the
-		// store directly: a read at asOf=putTS must report safe=true (this
-		// is the exact GetIfSafe(k, T) "safe=true,found=false" flip-flop
-		// the reviewer observed: a safe snapshot's answer must never change
-		// for the same T once it has been reported).
+		// A read at the PUT's own timestamp must be safe and see it.
 		_, foundFirst, safeFirst := coord.store.GetIfSafe("k", putTS)
 		if !safeFirst {
 			t.Fatalf("iteration %d: GetIfSafe(k, putTS) reported unsafe for a timestamp already applied", i)
@@ -158,14 +138,8 @@ func TestPutImmediatelyFollowedByTxn_TxnCommitTSNeverBelowPutCommitTS(t *testing
 	}
 }
 
-// TestGetIfSafe_SameSnapshotNeverFlipsFromFoundToNotFound is the direct
-// regression test for the reviewer's observed symptom: "a GetIfSafe(k,T)
-// with T <= safeTime gave safe=true,found=false then later
-// safe=true,found=true for the SAME snapshot timestamp after an
-// earlier-stamped write applied late — i.e. 'safe' isn't stable." With C1's
-// fix, a write can never apply "late" relative to its own timestamp's
-// position in safeTime's history, because timestamps are assigned in the
-// same serialized order they are proposed and applied in.
+// Once GetIfSafe(k, T) has answered safely, the answer for that T must never
+// change: no write may later apply with a timestamp at or below T.
 func TestGetIfSafe_SameSnapshotNeverFlipsFromFoundToNotFound(t *testing.T) {
 	coord := newLeaderCoordinatorWithUncertainty(t, 2*time.Millisecond)
 
