@@ -76,11 +76,8 @@ func TestInjectSkew_WidensClockUncertainty(t *testing.T) {
 	}
 }
 
-// TestInjectSkew_AutoRevertsAfterDuration is the regression test for Review
-// Focus finding I4: InjectSkew used to widen uncertainty permanently, so a
-// single call (e.g. one click of the dashboard's Skew button) slowed every
-// future commit-wait on that clock forever, with no way back short of a
-// process restart.
+// A skew injection must not outlive its duration, or every later commit-wait
+// on that clock pays the widened bound.
 func TestInjectSkew_AutoRevertsAfterDuration(t *testing.T) {
 	_, transport := newTestCluster("A")
 	h := NewHarness(transport)
@@ -100,4 +97,28 @@ func TestInjectSkew_AutoRevertsAfterDuration(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("expected uncertainty to auto-revert to its prior value (5ms), still at %v", clock.Uncertainty())
+}
+
+// A second injection while the first is still active must not be undone by
+// the first one's timer, and once the latest one expires the clock goes back
+// to the uncertainty it had before either injection.
+func TestInjectSkew_OverlappingInjections_LatestRevertWins(t *testing.T) {
+	_, transport := newTestCluster("A")
+	h := NewHarness(transport)
+	clock := truetime.NewClock()
+	clock.SetUncertainty(75 * time.Millisecond)
+
+	h.InjectSkew(clock, 200*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	h.InjectSkew(clock, 300*time.Millisecond)
+
+	time.Sleep(150 * time.Millisecond) // first injection's timer has fired
+	if got := clock.Uncertainty(); got != 300*time.Millisecond {
+		t.Fatalf("first injection's revert overrode the second: uncertainty %v, want 300ms", got)
+	}
+
+	time.Sleep(400 * time.Millisecond)
+	if got := clock.Uncertainty(); got != 75*time.Millisecond {
+		t.Fatalf("uncertainty did not return to baseline: %v, want 75ms", got)
+	}
 }

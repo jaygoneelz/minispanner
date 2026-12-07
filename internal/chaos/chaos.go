@@ -4,6 +4,7 @@
 package chaos
 
 import (
+	"sync"
 	"time"
 
 	"minispanner/internal/raft"
@@ -14,11 +15,22 @@ import (
 // cluster. It is safe for concurrent use.
 type Harness struct {
 	transport *raft.InProcessTransport
+
+	skewMu sync.Mutex
+	skews  map[*truetime.Clock]*skewState
+}
+
+// skewState tracks an active skew injection on one clock. baseline is the
+// uncertainty from before the first of any overlapping injections; gen
+// identifies the latest injection, whose timer alone may revert.
+type skewState struct {
+	baseline time.Duration
+	gen      uint64
 }
 
 // NewHarness returns a Harness that injects partitions through transport.
 func NewHarness(transport *raft.InProcessTransport) *Harness {
-	return &Harness{transport: transport}
+	return &Harness{transport: transport, skews: make(map[*truetime.Clock]*skewState)}
 }
 
 // InjectPartition partitions a and b immediately, then automatically heals
@@ -31,26 +43,28 @@ func (h *Harness) InjectPartition(a, b string, d time.Duration) {
 	})
 }
 
-// InjectSkew widens clock's uncertainty bound to d, simulating a node whose
-// TrueTime uncertainty has grown (e.g. due to a slow or drifting local
-// oscillator), then automatically reverts it back to whatever uncertainty
-// clock had immediately before this call, after d — mirroring
-// InjectPartition's auto-heal, on its own timer that does not block the
-// caller.
-//
-// This used to leave the widened uncertainty in place forever: every
-// subsequent commit-wait on that clock would keep paying the widened delay
-// indefinitely, with no way back short of restarting the process — on the
-// dashboard, one click of its Skew button permanently slowed every future
-// PUT on that node (see Review Focus finding I4). Capturing and restoring
-// the prior value (rather than hardcoding a revert to zero) means stacked
-// or repeated skew injections against the same clock behave reasonably:
-// the most recent call's revert restores what was in effect right before
-// it, not an assumed baseline.
+// InjectSkew widens clock's uncertainty to d, then reverts it after d. If
+// another injection on the same clock is still active, the new one replaces
+// it: the earlier timer becomes a no-op, and the clock reverts to the
+// uncertainty it had before the first injection.
 func (h *Harness) InjectSkew(clock *truetime.Clock, d time.Duration) {
-	prevUncertainty := clock.Uncertainty()
+	h.skewMu.Lock()
+	st, active := h.skews[clock]
+	if !active {
+		st = &skewState{baseline: clock.Uncertainty()}
+		h.skews[clock] = st
+	}
+	st.gen++
+	gen := st.gen
 	clock.SetUncertainty(d)
+	h.skewMu.Unlock()
+
 	time.AfterFunc(d, func() {
-		clock.SetUncertainty(prevUncertainty)
+		h.skewMu.Lock()
+		defer h.skewMu.Unlock()
+		if cur, ok := h.skews[clock]; ok && cur == st && cur.gen == gen {
+			clock.SetUncertainty(st.baseline)
+			delete(h.skews, clock)
+		}
 	})
 }
