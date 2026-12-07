@@ -72,12 +72,12 @@ jobs:
           name: verification-report
           path: report/latest.json
 
-      # Task 18's Dockerfile must make sure report/latest.json (committed
-      # here, relative to the repo root) is included in the built image, so
-      # that Task 16's `GET /dashboard/report` can read it directly off disk
-      # wherever the dashboard process runs. The upload-artifact step above
-      # only places the file in the Actions UI for manual download, which a
-      # deployed dashboard process can't reach.
+      # The Dockerfile copies report/latest.json (committed here, relative
+      # to the repo root) into the built image, so the dashboard's
+      # GET /dashboard/report can read it directly off disk wherever the
+      # dashboard process runs. The upload-artifact step above only places
+      # the file in the Actions UI for manual download, which a deployed
+      # dashboard process can't reach.
       - name: Commit report/latest.json back to the repo
         if: github.event_name == 'push' && github.actor != 'github-actions[bot]'
         run: |

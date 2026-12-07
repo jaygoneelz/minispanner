@@ -1,7 +1,7 @@
-// Command combinereport merges Task 13's TLC model-checking output, Task
-// 14's Elle consistency-check report and the chaos suite's own
-// fault-injection metadata into the single report/latest.json shape Task 16
-// reads: {commit, opCount, partitionsInjected, tlcResult, elleViolations}.
+// Command combinereport merges TLC's model-checking output, Elle's
+// consistency-check report and the chaos suite's own fault-injection
+// metadata into the single report/latest.json shape the dashboard reads:
+// {commit, opCount, partitionsInjected, tlcResult, elleViolations}.
 //
 // Usage:
 //
@@ -40,7 +40,7 @@ type chaosMeta struct {
 	SkewEventsInjected int `json:"skewEventsInjected"`
 }
 
-// combinedReport is the report/latest.json shape Task 16 reads.
+// combinedReport is the report/latest.json shape the dashboard reads.
 type combinedReport struct {
 	Commit             string        `json:"commit"`
 	OpCount            int           `json:"opCount"`

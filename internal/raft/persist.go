@@ -26,7 +26,7 @@ type persistedState struct {
 // against the process's current working directory) if dataDir is empty.
 //
 // This used to always be CWD-relative with no way to override it — Review
-// Focus finding C3: Task 18's Dockerfile runs the binary as a non-root user
+// Focus finding C3: the Dockerfile runs the binary as a non-root user
 // in a root-owned WORKDIR, so the first persist attempt's write to a
 // CWD-relative path panicked with permission denied. dataDir lets the
 // deployed binary be pointed at a directory the Dockerfile has chowned to
@@ -55,7 +55,7 @@ func (n *RaftNode) Persist() error {
 // log be observed outside this node -- in particular before returning an
 // RPC reply, and before a leader lets a Propose's entry go out over the
 // transport. A write that happened but was never persisted, followed by a
-// crash, is exactly the scenario this task exists to prevent.
+// crash, is exactly the scenario persistence exists to prevent.
 func (n *RaftNode) persistLocked() error {
 	state := persistedState{
 		CurrentTerm: n.currentTerm,

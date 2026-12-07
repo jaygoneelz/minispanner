@@ -37,7 +37,7 @@ func (r *Recorder) Record(op Operation) {
 
 // exportedOperation is the exact JSON shape ExportJSON writes for one
 // Operation. See the doc comment on ExportJSON for the field-by-field
-// contract that Task 14's Elle-based checker relies on.
+// contract the Elle-based checker (verification/elle/check.clj) relies on.
 type exportedOperation struct {
 	Type  string `json:"type"`
 	Key   string `json:"key"`
@@ -48,9 +48,10 @@ type exportedOperation struct {
 }
 
 // ExportJSON writes the recorded operation history to path as a JSON array,
-// in the order the operations were Recorded. This shape is load-bearing: a
-// later task (Task 14, a Clojure/Elle-based checker) parses this file
-// unchanged, so it must not change without updating that consumer too.
+// in the order the operations were Recorded. This shape is load-bearing:
+// verification/elle/check.clj (a Clojure/Elle-based consistency checker)
+// parses this file unchanged, so it must not change without updating that
+// consumer too.
 //
 // Each element of the array is an object with exactly these fields:
 //

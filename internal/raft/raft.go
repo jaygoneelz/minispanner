@@ -1,4 +1,6 @@
-// Package raft implements leader election for a small Raft-based cluster.
+// Package raft implements Raft consensus for a small cluster: leader
+// election, log replication and commit, periodic leader heartbeats, and
+// crash-recoverable persistence of each node's term, vote, and log.
 package raft
 
 import (
@@ -535,7 +537,7 @@ func (n *RaftNode) replicateToPeer(peer string, term uint64) {
 // nothing to call replicateToPeer for, so it never calls this and can never
 // advance its commit index, even though it trivially holds a majority (of
 // one) by itself. Tests work around this today by running a 2-node cluster
-// instead of a single node. See internal/txn Task 10 review notes.
+// instead of a single node.
 func (n *RaftNode) maybeAdvanceCommit(term uint64) {
 	n.mu.Lock()
 	if n.role != Leader || n.currentTerm != term {

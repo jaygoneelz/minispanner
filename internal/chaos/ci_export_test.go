@@ -29,7 +29,7 @@ const ciHistoryPath = "history.json"
 
 // ciMetaPath is written alongside ciHistoryPath with fault-injection
 // metadata that Recorder.ExportJSON's history-array shape has no room for
-// (see history.go's doc comment: that shape is load-bearing for Task 14's
+// (see history.go's doc comment: that shape is load-bearing for the Elle
 // checker and must not change). The CI combine step reads this file for
 // the report's partitionsInjected field.
 const ciMetaPath = "history_meta.json"
@@ -194,9 +194,9 @@ func doTxn(rec *Recorder, h http.Handler, writes map[string][]byte) {
 // and a multi-key transaction) against a 3-node cluster while injecting one
 // network partition and one clock-skew event, then exports the recorded
 // operation history to a fixed path (ciHistoryPath) for the CI pipeline's
-// TLC and Elle checks (Task 15, steps 1-2) to pick up, alongside a small
-// metadata file (ciMetaPath) recording how many faults were injected, which
-// history.json's own shape (Task 12) has no field for.
+// TLC and Elle checks to pick up, alongside a small metadata file
+// (ciMetaPath) recording how many faults were injected, which
+// history.json's own shape has no field for.
 func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	cluster := newCICluster(t)
 	harness := NewHarness(cluster.transport)

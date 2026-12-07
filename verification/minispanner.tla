@@ -128,13 +128,28 @@ ClientRequest(n) ==
     /\ UNCHANGED <<currentTerm, state, votedFor, votesGranted, commitIndex, committed>>
 
 \* Leader n replicates its log to follower m via AppendEntries. We model the
-\* RPC at the granularity of "m's log becomes n's log" rather than tracking
-\* per-follower nextIndex/matchIndex and sending one entry at a time; this is
-\* a safe over-approximation for safety checking (see task-13-report.md):
-\* it can only make MORE states reachable than the real incremental
-\* protocol, never fewer, so any safety property that holds here also holds
-\* for the real, more constrained protocol. m must first be caught up to
-\* n's term (otherwise UpdateTerm applies first).
+\* RPC at the granularity of "m's log becomes n's log" in one atomic step,
+\* rather than tracking per-follower nextIndex/matchIndex and sending one
+\* entry at a time.
+\*
+\* This is a simplifying abstraction, not a safe (conservative) over-
+\* approximation: it is a reduced model of the real protocol, not a superset
+\* of it. The real, incremental AppendEntries RPC can produce states this
+\* step never reaches at all — a follower whose log already shares a longer
+\* matching suffix with the leader's before this RPC, a stale or reordered
+\* RPC arriving after a later one, or m crashing and restarting mid-
+\* replication with some of n's entries already durable and others not. A
+\* whole-log overwrite collapses all of that into a single step, so the
+\* state space TLC explores here is strictly smaller than the real
+\* protocol's, not larger. That means a safety property TLC confirms on this
+\* model is real, useful evidence about the protocol's core commit/election
+\* logic, but it is not by itself a proof that the full, real incremental
+\* protocol — with its much larger space of partial-replication, reordering,
+\* and crash/restart interleavings — can never violate that property; those
+\* paths are exactly where a real implementation bug (as opposed to a
+\* protocol-design bug) is most likely to live, and this model does not
+\* exercise them. m must first be caught up to n's term (otherwise
+\* UpdateTerm applies first).
 AppendEntries(n, m) ==
     /\ n # m
     /\ state[n] = "Leader"
@@ -174,7 +189,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
-\* Safety invariants (see task-13-brief.md)
+\* Safety invariants
 
 \* At most one leader per term.
 ElectionSafety ==

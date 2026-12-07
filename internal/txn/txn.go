@@ -468,8 +468,8 @@ func (c *Coordinator) applyWrites(writes map[string][]byte, commitTS time.Time) 
 	for key, value := range writes {
 		// Re-encoding through storage.EncodePutCommand and Apply (rather
 		// than calling store.Put directly and bumping safeTime by hand)
-		// deliberately reuses Task 9's own safeTime-advancement logic
-		// instead of a second copy of it living in this package.
+		// deliberately reuses MVCCStore.Apply's own safeTime-advancement
+		// logic instead of a second copy of it living in this package.
 		encoded, err := storage.EncodePutCommand(key, value, commitTS)
 		if err != nil {
 			// storage.EncodePutCommand only fails encoding a
@@ -712,14 +712,15 @@ func (c *Coordinator) ExecutePut(key string, value []byte) (time.Time, error) {
 // only returns once wall-clock time has passed commitTS + uncertainty, so
 // safeTime == commitTS is, by construction, already behind "now" the moment
 // the write is acknowledged). A GET with a wall-clock-"now" as_of (or no
-// as_of at all, before this task's api.Server.handleGet change) would then
-// refuse almost every read with a 503, including one immediately following
-// its own just-committed write from a different caller.
+// as_of at all, before api.Server.handleGet was changed to default to
+// SafeTime() instead) would then refuse almost every read with a 503,
+// including one immediately following its own just-committed write from a
+// different caller.
 //
 // Calling this periodically (see RunClosedTimestampLoop) keeps safeTime
-// advancing even without new writes, which is what the task brief's
-// "piggyback a closed-timestamp value on the heartbeat, or propose a no-op/
-// advance-safe-time marker periodically" calls for; the advance is itself
+// advancing even without new writes — piggybacking a closed-timestamp
+// advance onto the same proposal machinery every other write already uses;
+// the advance is itself
 // driven through the normal Raft commit pipeline (propose → replicate →
 // commit → onCommit), so every replica's safeTime advances, not just the
 // leader's — important for the dashboard's per-node replication-lag figure

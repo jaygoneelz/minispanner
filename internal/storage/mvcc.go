@@ -88,12 +88,18 @@ func (s *MVCCStore) Get(key string, asOf time.Time) (value []byte, found bool) {
 }
 
 // Apply decodes entry.Command as a putCommand and applies it to the store.
-// It is registered as a RaftNode's OnCommit callback.
 //
-// Apply is invoked by RaftNode while it holds its internal applyMu lock
-// (see Task 3). It must therefore NEVER call back into any RaftNode method
-// that itself needs applyMu (Propose, HandleAppendEntries, etc.) — doing so
-// deadlocks. Apply only touches MVCCStore's own internal state (via Put).
+// A RaftNode exposes only a single OnCommit callback slot, and in this
+// system that slot is claimed by internal/txn.Coordinator (not Apply
+// directly): Coordinator decodes its own envelope format and calls Apply
+// itself, once per key, inside its own OnCommit callback — see
+// Coordinator.applyWrites. Apply still runs with RaftNode's internal
+// applyMu lock held (RaftNode invokes OnCommit, which invokes Coordinator's
+// callback, which invokes Apply, all before applyMu is released), so the
+// same constraint applies transitively: nothing in this call chain may call
+// back into a RaftNode method that itself needs applyMu (Propose,
+// HandleAppendEntries, etc.) — doing so deadlocks. Apply only touches
+// MVCCStore's own internal state (via Put).
 func (s *MVCCStore) Apply(entry raft.LogEntry) {
 	var cmd putCommand
 	dec := gob.NewDecoder(bytes.NewReader(entry.Command))

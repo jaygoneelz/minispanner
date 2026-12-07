@@ -19,8 +19,8 @@ import (
 	"minispanner/internal/truetime"
 )
 
-// staticFS embeds the dashboard's static frontend (Task 17:
-// index.html/app.js/styles.css) into the binary, so Handler can serve it
+// staticFS embeds the dashboard's static frontend
+// (index.html/app.js/styles.css) into the binary, so Handler can serve it
 // regardless of the process's working directory — unlike defaultReportPath,
 // which intentionally reads from disk at request time so it always reflects
 // the latest CI-committed report.
@@ -29,34 +29,32 @@ import (
 var staticFS embed.FS
 
 // defaultReportPath is where report/latest.json lives relative to the
-// binary's working directory, per Task 15: CI commits the combined
-// verification report there.
+// binary's working directory: CI commits the combined verification report
+// there.
 const defaultReportPath = "report/latest.json"
 
 // DashboardServer serves cluster state, the latest verification report, and
 // chaos-injection endpoints for a running MiniSpanner cluster.
 //
-// Constructor signature: the brief lists
-// NewDashboardServer(nodes []*raft.RaftNode, harness *chaos.Harness). A bare
-// slice of nodes loses the one thing every other handler here needs to key
-// off of — each node's string ID (RaftNode.id is unexported, and there is no
-// exported getter: every other package that wires up a cluster, e.g.
-// internal/chaos's and internal/api's own tests, does so with a
-// map[string]*raft.RaftNode precisely so callers never lose track of which
-// node is which). GET /dashboard/state has to report per-node role/term
-// keyed by node ID, and POST /dashboard/chaos/partition has to validate the
-// two node names a caller supplies against real cluster members, so nodes is
-// a map[string]*raft.RaftNode here instead of a slice.
+// Constructor signature: nodes is a map[string]*raft.RaftNode rather than a
+// bare slice, since every handler here needs to key off of each node's
+// string ID (RaftNode.id is unexported, and there is no exported getter:
+// every other package that wires up a cluster, e.g. internal/chaos's and
+// internal/api's own tests, does so with a map[string]*raft.RaftNode
+// precisely so callers never lose track of which node is which).
+// GET /dashboard/state has to report per-node role/term keyed by node ID,
+// and POST /dashboard/chaos/partition has to validate the two node names a
+// caller supplies against real cluster members, so nodes is a
+// map[string]*raft.RaftNode here instead of a slice.
 //
-// Two more parameters were added for the same reason, following Task 11's
-// precedent of extending a brief's listed constructor signature rather than
-// having the server construct dependencies it has no way to build itself:
+// Two more parameters exist for the same reason — handing the server
+// dependencies it has no way to build itself, rather than constructing them
+// internally:
 //
 //   - stores map[string]*storage.MVCCStore: GET /dashboard/state reports a
 //     replication-lag figure per node (see nodeState's doc comment for the
 //     exact definition), which requires each node's own MVCCStore.SafeTime —
-//     nothing upstream of this task hands DashboardServer a store any other
-//     way.
+//     nothing else hands DashboardServer a store any other way.
 //   - clocks map[string]*truetime.Clock: POST /dashboard/chaos/skew calls
 //     chaos.Harness.InjectSkew(clock *truetime.Clock, d time.Duration),
 //     which needs the *truetime.Clock belonging to the named node. Mirrors
@@ -94,16 +92,12 @@ func (s *DashboardServer) SetReportPath(path string) {
 }
 
 // Handler returns the server's http.Handler, routing the dashboard's four
-// API endpoints plus the static frontend (Task 17) that consumes them.
-//
-// Task 16 left Handler with no static-file route at all — only the four API
-// endpoints below — which left no way for a browser to actually load the
-// page Task 17 builds. Per this task's brief and ruling, Handler now also
-// serves internal/dashboard/static (index.html, app.js, styles.css) at "/"
-// via http.FileServerFS over the embedded staticFS. The four
+// API endpoints plus the static frontend that consumes them: it serves
+// internal/dashboard/static (index.html, app.js, styles.css) at "/" via
+// http.FileServerFS over the embedded staticFS. The four
 // "METHOD /path"-patterned routes registered first take precedence over the
 // bare "/" pattern in Go's ServeMux regardless of registration order, so
-// this addition cannot shadow any existing API route.
+// this cannot shadow any of the four API routes.
 func (s *DashboardServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /dashboard/state", s.handleState)
@@ -127,8 +121,8 @@ func (s *DashboardServer) Handler() http.Handler {
 //
 // ReplicationLag is the time elapsed since that node's MVCCStore last
 // advanced its safe-read watermark (time.Since(store.SafeTime())), in
-// milliseconds. The brief leaves the exact lag formula to judgment; this one
-// was chosen because it directly answers the operator-facing question this
+// milliseconds. This formula was chosen because it directly answers the
+// operator-facing question this
 // endpoint exists for — "how far behind real time can this node's reads be
 // trusted as of right now?" — without needing a second node's state as a
 // reference point, unlike e.g. "my safeTime minus the leader's safeTime",

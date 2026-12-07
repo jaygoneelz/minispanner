@@ -1,9 +1,8 @@
 # fly.toml for minispanner.
 #
-# Deployment via `fly deploy` has NOT been run or verified in this sandbox
-# (no Fly.io credentials/daemon reachable here - see Task 18's controller
-# ruling). This file is written for the user to review and run themselves
-# with their own Fly.io account.
+# Deployment via `fly deploy` has NOT been run or verified here (no Fly.io
+# account/credentials available). This file is written for the user to
+# review and run themselves with their own Fly.io account.
 
 app = "minispanner"
 primary_region = "lhr"

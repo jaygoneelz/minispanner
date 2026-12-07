@@ -45,7 +45,7 @@ const closedTimestampInterval = 200 * time.Millisecond
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address for the API + dashboard")
-	reportPath := flag.String("report", "report/latest.json", "path to the CI-produced verification report (Task 15/16)")
+	reportPath := flag.String("report", "report/latest.json", "path to the CI-produced verification report")
 	dataDir := flag.String("data-dir", "", "directory Raft persistence reads/writes its per-node state files in (empty: the process's working directory)")
 	flag.Parse()
 
@@ -161,7 +161,7 @@ func main() {
 	// this demo's HTTP surface simple). Since the leader can change at any
 	// time (election, crash, partition), leaderAPIHandler picks whichever
 	// node currently reports Role() == Leader at request time — the same
-	// pattern Task 17's throwaway test harness used — rather than binding
+	// pattern an earlier internal test harness for this used — rather than binding
 	// the API permanently to whichever node happened to win the initial
 	// election.
 	leaderAPIHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,11 +182,11 @@ func main() {
 
 	// Both the client API and the dashboard (state/report/chaos controls
 	// plus its static frontend) are served on one mux behind one
-	// http.Server, per the brief's Step 1 and the spec's Section 7
-	// single-binary deployment model. The three explicit API patterns are
-	// registered first; dash.Handler()'s own bare "/" pattern (serving the
-	// dashboard's four endpoints plus its embedded static frontend) only
-	// ever matches requests none of them claimed.
+	// http.Server, per the design spec's single-binary deployment model.
+	// The three explicit API patterns are registered first; dash.Handler()'s
+	// own bare "/" pattern (serving the dashboard's four endpoints plus its
+	// embedded static frontend) only ever matches requests none of them
+	// claimed.
 	mux := http.NewServeMux()
 	mux.Handle("/kv/", leaderAPIHandler)
 	mux.Handle("/txn", leaderAPIHandler)
