@@ -48,19 +48,31 @@ own timestamp assignment, not serially after it.
 
 **Leader readiness:** every new leader appends a no-op as the first entry
 of its term. Until that no-op has been applied locally, the leader's store
-may still be missing writes its predecessor committed, so its Coordinator
-refuses reads, writes, and timestamp assignment (`503`, "leader not yet
-ready") rather than serve stale state. In practice this window is a few
-milliseconds after an election; callers wait up to 2s before getting the
-error.
+may still be missing writes its predecessor committed, so every path that
+would otherwise trust this leader's state waits on that same barrier
+(`AwaitReadyForRead`/`awaitReadyLocked`) and returns `503` ("leader not yet
+ready") rather than serve stale state: `PUT`, `POST /txn`'s `Execute`, the
+closed-timestamp-advance loop, and — to close the one gap those left open —
+the default-as_of `GET` path, i.e. a `GET` with no `as_of` query param.
+Without this, a newly elected leader's `SafeTime()` could look current
+while still a few milliseconds into applying entries an earlier leader
+committed, letting such a `GET` return stale data instead of waiting or
+refusing. An explicit `as_of` is never gated this way — it only ever reads
+what `GetIfSafe` already proves safe against `SafeTime()`, so the barrier
+has nothing to add there, and gating it would only add unneeded latency.
+The wait itself does not compete with writes for the Coordinator's write-
+serialization lock (`execMu`): reads and writes never queue behind each
+other, only behind this leader catching up. In practice this window is a
+few milliseconds after an election; callers wait up to 2s before getting
+the error.
 
 **Read path:** client specifies a past timestamp, or omits one entirely to
-get the leader's own most recent safe snapshot. All client requests
-(reads included) are routed to whichever node currently reports itself as
-Raft leader — see "All three simulated Raft nodes..." below — rather than
-being served by an arbitrary replica; what varies per-request is only the
-requested timestamp, which the leader refuses (`503`) if its own computed
-"safe time" hasn't caught up to it yet.
+get the leader's own most recent safe snapshot (gated by leader readiness,
+above). All client requests (reads included) are routed to whichever node
+currently reports itself as Raft leader — see "All three simulated Raft
+nodes..." below — rather than being served by an arbitrary replica; what
+varies per-request is only the requested timestamp, which the leader
+refuses (`503`) if its own computed "safe time" hasn't caught up to it yet.
 
 All three simulated Raft nodes run as goroutines in one process, wired
 through an in-process simulated transport (not real sockets) so the chaos
@@ -268,8 +280,10 @@ discover by reading the code closely:
 - **No log compaction or snapshotting.** The Raft log and the MVCC store
   both keep every entry/version forever; nothing truncates or compacts
   them. Heartbeats do not touch disk, but every log entry is persisted on
-  every node, and an idle leader still adds one closed-timestamp entry
-  every 2 seconds (about 43,000 entries a day). Measured persist cost by
+  every node, and an idle leader still adds one closed-timestamp entry —
+  measured at roughly every ~4 seconds in practice (the 2s loop skips a
+  round whenever safe time is already recent enough), i.e. about
+  20,000-26,000 entries and 4-5MB a day. Measured persist cost by
   log size: 2MB → 28ms, 14MB → 72ms, 48MB →
   279ms — all while holding the node's main lock, which will eventually
   push persist time past the 150-300ms election timeout and reintroduce
@@ -277,7 +291,10 @@ discover by reading the code closely:
   from a different cause, the longer a cluster runs. Out of scope to fully
   fix here (a real compaction/snapshot mechanism is a substantial addition
   for a portfolio-scope project), but worth knowing before running this
-  for a long-lived demo rather than a short one.
+  for a long-lived demo rather than a short one. In practice, restart the
+  binary if a demo cluster has been running continuously for more than
+  about a week; at ~4-5MB/day per node the log stays small well past that,
+  but it's a cheap habit against the unbounded growth above.
 - **`Propose` waits for every peer's reply, not just a majority.** A
   write's latency is bounded by its slowest replica, not the median one —
   under injected network delay, one slow or unreachable peer slows every

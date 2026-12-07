@@ -181,7 +181,11 @@ func decodeAdvanceCommandPayload(payload []byte) (commitTS time.Time, seq uint64
 // entries earlier leaders committed until its own no-op (the first entry of
 // its term) has been applied. Every call waits for that before reading,
 // assigning a timestamp, or proposing (see awaitReadyLocked), and then
-// proposes only in that same term (RaftNode.ProposeInTerm).
+// proposes only in that same term (RaftNode.ProposeInTerm). A caller that
+// only reads (the HTTP API's default-as_of GET) waits on the same barrier
+// through AwaitReadyForRead instead, which checks the identical state but
+// does not take execMu, since a read has no need to queue behind execMu's
+// write serialization.
 //
 // Commit timestamps come from assignCommitTSLocked: TrueTime-sourced, and
 // strictly greater than both every timestamp this Coordinator assigned
@@ -317,6 +321,25 @@ func (c *Coordinator) awaitReadyLocked() (floor, term uint64, err error) {
 		floor, term, err = c.leaderState()
 		if err != ErrLeaderNotReady || time.Now().After(deadline) {
 			return floor, term, err
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// AwaitReadyForRead waits, up to leaderReadyTimeout, until this node is a
+// leader that has applied its current term's no-op, the same readiness bar
+// every write already waits on. It exists for the default-as_of GET path:
+// that read must not be served from a newly elected leader's SafeTime()
+// during its few-millisecond catch-up window, but it also must not queue
+// behind execMu, since reads shouldn't wait on writes. It returns ErrNotLeader
+// or ErrLeaderNotReady (on timeout) exactly as leaderState/awaitReadyLocked
+// do, just without taking execMu or returning the floor/term a propose needs.
+func (c *Coordinator) AwaitReadyForRead() error {
+	deadline := time.Now().Add(leaderReadyTimeout)
+	for {
+		_, _, err := c.leaderState()
+		if err != ErrLeaderNotReady || time.Now().After(deadline) {
+			return err
 		}
 		time.Sleep(time.Millisecond)
 	}

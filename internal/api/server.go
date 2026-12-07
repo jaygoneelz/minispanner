@@ -109,13 +109,28 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 // handleGet serves GET /kv/{key}?as_of=<RFC3339>. Without as_of it reads at
 // this replica's SafeTime(): the latest snapshot it can certify as fully
 // applied, which the closed-timestamp loop keeps close to wall-clock time
-// even when idle. An explicit as_of ahead of SafeTime() gets a 503 rather
-// than a possibly stale value.
+// even when idle. Before taking that default SafeTime(), it waits for this
+// leader's own readiness barrier (the same one PUT and txn Execute wait on),
+// since a newly elected leader's SafeTime() can otherwise look current while
+// it is still a few milliseconds into applying entries earlier leaders
+// committed — serving a stale read. An explicit as_of is never gated this
+// way: it only ever reads what GetIfSafe already proves is safe against
+// SafeTime(), so there's nothing for the barrier to protect there. An
+// explicit as_of ahead of SafeTime() still gets a 503 rather than a possibly
+// stale value.
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 
+	raw := r.URL.Query().Get("as_of")
+	if raw == "" {
+		if err := s.coord.AwaitReadyForRead(); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
+
 	asOf := s.store.SafeTime()
-	if raw := r.URL.Query().Get("as_of"); raw != "" {
+	if raw != "" {
 		parsed, err := parseAsOf(raw)
 		if err != nil {
 			http.Error(w, "invalid as_of: "+err.Error(), http.StatusBadRequest)
