@@ -8,6 +8,7 @@ import (
 
 	"minispanner/internal/raft"
 	"minispanner/internal/storage"
+	"minispanner/internal/truetime"
 )
 
 // newLeaderCoordinator spins up a two-node Raft cluster wired through the
@@ -52,7 +53,9 @@ func newLeaderCoordinator(t *testing.T) *Coordinator {
 	}
 
 	store := storage.NewMVCCStore()
-	return NewCoordinator(leader, store)
+	clock := truetime.NewClock()
+	clock.SetUncertainty(1 * time.Millisecond)
+	return NewCoordinator(leader, store, clock)
 }
 
 func encodeInt(v uint64) []byte {

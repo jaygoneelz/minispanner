@@ -57,11 +57,11 @@ func newTestServer(t *testing.T) *Server {
 	}
 
 	store := storage.NewMVCCStore()
-	coord := txn.NewCoordinator(leader, store)
 	clock := truetime.NewClock()
 	clock.SetUncertainty(5 * time.Millisecond)
+	coord := txn.NewCoordinator(leader, store, clock)
 
-	return NewServer(leader, store, coord, clock)
+	return NewServer(store, coord)
 }
 
 func doRequest(t *testing.T, h http.Handler, method, target string, body any) *httptest.ResponseRecorder {

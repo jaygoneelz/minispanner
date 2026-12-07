@@ -72,9 +72,6 @@ func TestDelay_DelaysDelivery(t *testing.T) {
 func TestMajorityPartition_MajoritySideKeepsCommitting_MinoritySideStalls(t *testing.T) {
 	nodes, transport := newTestCluster("A", "B", "C")
 
-	var commitMu [3]struct{}
-	_ = commitMu
-
 	commitsA := make(chan LogEntry, 16)
 	commitsC := make(chan LogEntry, 16)
 	nodes["A"].OnCommit(func(e LogEntry) { commitsA <- e })
@@ -117,9 +114,22 @@ func TestMajorityPartition_MajoritySideKeepsCommitting_MinoritySideStalls(t *tes
 		t.Fatalf("expected Propose on leader to succeed")
 	}
 
-	select {
-	case <-commitsA:
-	case <-time.After(2 * time.Second):
+	// A newly elected leader also proposes its own no-op entry on election
+	// (see raft.go's proposeNoOpAsLeader), so commitsA may see that commit
+	// before "majority-command"'s; drain until the specific entry this test
+	// cares about shows up, rather than treating any commit as proof.
+	deadline = time.Now().Add(2 * time.Second)
+	found := false
+	for time.Now().Before(deadline) && !found {
+		select {
+		case e := <-commitsA:
+			if string(e.Command) == "majority-command" {
+				found = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !found {
 		t.Fatalf("expected majority side to commit the proposed entry")
 	}
 

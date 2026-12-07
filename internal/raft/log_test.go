@@ -72,37 +72,44 @@ func TestPropose_ReplicatesToMajorityThenCommits(t *testing.T) {
 		t.Fatalf("expected A to become leader, got role %v", a.Role())
 	}
 
+	// a.startElection() (above) itself already proposed and committed one
+	// entry before this call: becomeLeaderLocked's caller also calls
+	// proposeNoOpAsLeader (see Review Focus finding I2(b)), so this
+	// Propose's entry lands at index 2, not index 1.
 	index, term, isLeader := a.Propose([]byte("set x=1"))
 	if !isLeader {
 		t.Fatalf("expected Propose to report leader")
 	}
-	if index != 1 || term != 1 {
-		t.Fatalf("expected index=1 term=1, got index=%d term=%d", index, term)
+	if index != 2 || term != 1 {
+		t.Fatalf("expected index=2 term=1 (index 1 is the leader's own election no-op), got index=%d term=%d", index, term)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(committed) != 1 {
-		t.Fatalf("expected 1 committed entry, got %d", len(committed))
+	if len(committed) != 2 {
+		t.Fatalf("expected 2 committed entries (the election no-op, then set x=1), got %d: %+v", len(committed), committed)
 	}
-	if string(committed[0].Command) != "set x=1" {
-		t.Fatalf("expected committed command %q, got %q", "set x=1", committed[0].Command)
+	if string(committed[0].Command) != string(noOpCommand) {
+		t.Fatalf("expected first committed entry to be the leader's own election no-op, got %q", committed[0].Command)
 	}
-	if committed[0].Index != 1 || committed[0].Term != 1 {
-		t.Fatalf("expected committed entry index=1 term=1, got %+v", committed[0])
+	if string(committed[1].Command) != "set x=1" {
+		t.Fatalf("expected second committed command %q, got %q", "set x=1", committed[1].Command)
+	}
+	if committed[1].Index != 2 || committed[1].Term != 1 {
+		t.Fatalf("expected committed entry index=2 term=1, got %+v", committed[1])
 	}
 
-	// Followers must also have replicated and applied the entry.
+	// Followers must also have replicated and applied both entries.
 	for _, n := range []*RaftNode{b, c} {
 		n.mu.Lock()
 		gotIndex := n.log.lastIndex()
 		gotCommit := n.commitIndex
 		n.mu.Unlock()
-		if gotIndex != 1 {
-			t.Fatalf("expected follower log to have the entry, got lastIndex=%d", gotIndex)
+		if gotIndex != 2 {
+			t.Fatalf("expected follower log to have both entries, got lastIndex=%d", gotIndex)
 		}
-		if gotCommit != 1 {
-			t.Fatalf("expected follower commitIndex=1, got %d", gotCommit)
+		if gotCommit != 2 {
+			t.Fatalf("expected follower commitIndex=2, got %d", gotCommit)
 		}
 	}
 }
@@ -131,7 +138,11 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 		committed = append(committed, e)
 	})
 
-	// A becomes leader of term 1.
+	// A becomes leader of term 1. This itself proposes and replicates one
+	// entry (the election no-op — see Review Focus finding I2(b)) to both B
+	// and C before C is partitioned below, so it lands at index 1 on all
+	// three nodes; "set x=1" (proposed after the partition) lands at index
+	// 2, reaching only B.
 	a.startElection()
 	if a.Role() != Leader {
 		t.Fatalf("expected A to become leader, got role %v", a.Role())
@@ -148,15 +159,15 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 	b.mu.Lock()
 	bLastIndex := b.log.lastIndex()
 	b.mu.Unlock()
-	if bLastIndex != 1 {
-		t.Fatalf("expected B to have replicated the entry, got lastIndex=%d", bLastIndex)
+	if bLastIndex != 2 {
+		t.Fatalf("expected B to have replicated both entries (election no-op + set x=1), got lastIndex=%d", bLastIndex)
 	}
 
 	c.mu.Lock()
 	cLastIndex := c.log.lastIndex()
 	c.mu.Unlock()
-	if cLastIndex != 0 {
-		t.Fatalf("expected C to NOT have the entry (it was partitioned), got lastIndex=%d", cLastIndex)
+	if cLastIndex != 1 {
+		t.Fatalf("expected C to have only the pre-partition election no-op (not set x=1), got lastIndex=%d", cLastIndex)
 	}
 
 	// The leader now crashes, before acking the client. Simulate this by
@@ -179,41 +190,53 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 		t.Fatalf("expected B (up-to-date log) to become the new leader, got role %v", b.Role())
 	}
 
-	// The entry must still be present in the new leader's log.
+	// The entry must still be present in the new leader's log. (B's log also
+	// carries the pre-crash election no-op at index 1, and — since
+	// b.startElection() above already made B leader — its own fresh
+	// election no-op at a later index; this test only cares that "set x=1"
+	// itself survived somewhere in there.)
 	b.mu.Lock()
 	preserved := b.log.entriesFrom(1)
 	b.mu.Unlock()
-	if len(preserved) != 1 || string(preserved[0].Command) != "set x=1" {
+	foundSetX1 := false
+	for _, e := range preserved {
+		if string(e.Command) == "set x=1" {
+			foundSetX1 = true
+		}
+	}
+	if !foundSetX1 {
 		t.Fatalf("expected new leader B to still have the entry, got %+v", preserved)
 	}
 
-	// Committing it: the new leader proposes a new entry in its own
-	// term. Once that entry replicates to a majority, Raft's commitment
-	// rule lets commitIndex jump past it, which also commits everything
-	// before it in the log -- including the entry from the old leader
-	// (whether or not it was already marked committed before the crash).
-	b.Propose([]byte("noop"))
+	// b.startElection() (above) itself already proposes and replicates its
+	// own election no-op the moment B becomes leader, which — per Raft's
+	// commitment rule — already commits everything up through it, including
+	// the still-uncommitted "set x=1" entry from the old leader. The test's
+	// own explicit b.Propose below is kept as an additional, independent
+	// current-term entry to also observe committing.
+	b.Propose([]byte("test-marker"))
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(committed) < 1 {
-		t.Fatalf("expected at least the preserved entry to be committed, got %+v", committed)
-	}
-	first := committed[0]
-	if string(first.Command) != "set x=1" {
-		t.Fatalf("expected first committed entry to be the preserved one, got %+v", first)
-	}
-	if first.Term != 1 {
-		t.Fatalf("expected preserved entry to keep its original term 1, got %d", first.Term)
-	}
 
-	var sawNoop bool
+	var sawSetX1, sawMarker bool
+	var setX1Term uint64
 	for _, e := range committed {
-		if string(e.Command) == "noop" {
-			sawNoop = true
+		switch string(e.Command) {
+		case "set x=1":
+			sawSetX1 = true
+			setX1Term = e.Term
+		case "test-marker":
+			sawMarker = true
 		}
 	}
-	if !sawNoop {
+	if !sawSetX1 {
+		t.Fatalf("expected the preserved pre-crash entry to be committed, got %+v", committed)
+	}
+	if setX1Term != 1 {
+		t.Fatalf("expected preserved entry to keep its original term 1, got %d", setX1Term)
+	}
+	if !sawMarker {
 		t.Fatalf("expected the new leader's own entry to also commit, got %+v", committed)
 	}
 }

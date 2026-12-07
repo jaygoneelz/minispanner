@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 // persistedState is the on-disk representation of the parts of a RaftNode's
@@ -20,8 +21,25 @@ type persistedState struct {
 	Log         []LogEntry `json:"log"`
 }
 
-func persistFilePath(id string) string {
-	return fmt.Sprintf("minispanner-raft-%s.json", id)
+// persistFilePath returns where a node's persisted state lives: dataDir
+// joined with its per-id filename, or just the bare filename (resolved
+// against the process's current working directory) if dataDir is empty.
+//
+// This used to always be CWD-relative with no way to override it — Review
+// Focus finding C3: Task 18's Dockerfile runs the binary as a non-root user
+// in a root-owned WORKDIR, so the first persist attempt's write to a
+// CWD-relative path panicked with permission denied. dataDir lets the
+// deployed binary be pointed at a directory the Dockerfile has chowned to
+// that user ahead of time (see RaftNode.dataDir, LoadRaftNode, and
+// cmd/minispanner/main.go's -data-dir flag), while the empty default keeps
+// every existing test and local/dev invocation's CWD-relative behavior
+// unchanged.
+func persistFilePath(dataDir, id string) string {
+	name := fmt.Sprintf("minispanner-raft-%s.json", id)
+	if dataDir == "" {
+		return name
+	}
+	return filepath.Join(dataDir, name)
 }
 
 // Persist writes the node's current term, vote, and log entries to disk.
@@ -50,7 +68,17 @@ func (n *RaftNode) persistLocked() error {
 		return err
 	}
 
-	path := persistFilePath(n.id)
+	path := persistFilePath(n.dataDir, n.id)
+	// Defensively ensure the directory exists rather than assuming whatever
+	// created this RaftNode (or a container's entrypoint) already did —
+	// cheap, and it means a misconfigured or missing data directory shows up
+	// as a clear error from the write below rather than this being one more
+	// thing that must be set up exactly right to avoid a panic.
+	if dir := filepath.Dir(path); dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("raft: creating data directory %q: %w", dir, err)
+		}
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -63,11 +91,17 @@ func (n *RaftNode) persistLocked() error {
 
 // LoadRaftNode creates a RaftNode for id, restoring currentTerm, votedFor,
 // and the log from disk if a file persisted by a previous Persist call
-// exists, or starting fresh (the same as NewRaftNode) if it doesn't.
-func LoadRaftNode(id string, peers []string, transport Transport) (*RaftNode, error) {
+// exists under dataDir, or starting fresh (the same as NewRaftNode) if it
+// doesn't. dataDir is also remembered on the returned node, so its own
+// later Persist/persistLocked calls write back to the same place (see
+// persistFilePath). Pass "" for dataDir to use the process's current
+// working directory, matching NewRaftNode's historical (and still
+// default) behavior.
+func LoadRaftNode(id string, peers []string, transport Transport, dataDir string) (*RaftNode, error) {
 	n := NewRaftNode(id, peers, transport)
+	n.dataDir = dataDir
 
-	data, err := os.ReadFile(persistFilePath(id))
+	data, err := os.ReadFile(persistFilePath(dataDir, id))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return n, nil

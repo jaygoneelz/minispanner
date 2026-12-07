@@ -34,9 +34,19 @@ import (
 // enough that it doesn't make every write feel sluggish.
 const clockUncertainty = 75 * time.Millisecond
 
+// closedTimestampInterval is how often each node's Coordinator proposes a
+// closed-timestamp advance when it is leader (see
+// Coordinator.RunClosedTimestampLoop). Chosen well under the Raft election
+// timeout (150-300ms) so it never meaningfully competes with real traffic,
+// but frequent enough that an idle cluster's default GET (as_of defaulting
+// to SafeTime(), see api.Server.handleGet) never looks more than about
+// 200ms + the clock's uncertainty stale.
+const closedTimestampInterval = 200 * time.Millisecond
+
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address for the API + dashboard")
 	reportPath := flag.String("report", "report/latest.json", "path to the CI-produced verification report (Task 15/16)")
+	dataDir := flag.String("data-dir", "", "directory Raft persistence reads/writes its per-node state files in (empty: the process's working directory)")
 	flag.Parse()
 
 	ids := []string{"A", "B", "C"}
@@ -48,6 +58,11 @@ func main() {
 	// e.g. internal/api/server_test.go's newTestServer): construct every
 	// RaftNode with a nil transport first, then hand the completed map to
 	// NewInProcessTransport, which back-fills each node's transport.
+	//
+	// Each node is loaded via raft.LoadRaftNode (not raft.NewRaftNode)
+	// against dataDir, so a previously persisted term/vote/log is actually
+	// restored on restart — closing the other half of Review Focus finding
+	// C3 (persistence was written on every operation but never read back).
 	nodes := make(map[string]*raft.RaftNode, len(ids))
 	for _, id := range ids {
 		var peers []string
@@ -56,7 +71,11 @@ func main() {
 				peers = append(peers, other)
 			}
 		}
-		nodes[id] = raft.NewRaftNode(id, peers, nil)
+		n, err := raft.LoadRaftNode(id, peers, nil, *dataDir)
+		if err != nil {
+			log.Fatalf("minispanner: loading persisted state for node %s from %q: %v", id, *dataDir, err)
+		}
+		nodes[id] = n
 	}
 	transport := raft.NewInProcessTransport(nodes)
 	harness := chaos.NewHarness(transport)
@@ -88,13 +107,28 @@ func main() {
 	coords := make(map[string]*txn.Coordinator, len(ids))
 	apiServers := make(map[string]*api.Server, len(ids))
 	for _, id := range ids {
-		coord := txn.NewCoordinator(nodes[id], stores[id])
+		coord := txn.NewCoordinator(nodes[id], stores[id], clocks[id])
 		coords[id] = coord
-		apiServers[id] = api.NewServer(nodes[id], stores[id], coord, clocks[id])
+		apiServers[id] = api.NewServer(stores[id], coord)
 	}
 
 	for _, n := range nodes {
 		n.Start()
+	}
+
+	// Each node's Coordinator periodically advances its own replica's
+	// closed timestamp (MVCCStore.safeTime) even without a real write —
+	// a no-op on any node that isn't currently leader (see
+	// Coordinator.maybeAdvanceClosedTimestamp). This is Review Focus
+	// finding C2's fix: without it, safeTime only ever moves on a real
+	// write, so GET's default as_of (this replica's own SafeTime(), see
+	// api.Server.handleGet) would go stale indefinitely on an idle cluster,
+	// and the dashboard's per-node replication-lag figure would grow
+	// unboundedly even on a healthy cluster.
+	closedTSStop := make(chan struct{})
+	defer close(closedTSStop)
+	for _, coord := range coords {
+		go coord.RunClosedTimestampLoop(closedTimestampInterval, closedTSStop)
 	}
 
 	log.Printf("waiting for initial leader election among %v", ids)
@@ -161,6 +195,15 @@ func main() {
 	srv := &http.Server{
 		Addr:    *addr,
 		Handler: mux,
+		// Review Focus finding I4: a public HTTP server with no timeouts at
+		// all is vulnerable to a slow-client denial-of-service (a connection
+		// that opens and then sends/reads at a trickle, tying up a goroutine
+		// and a file descriptor indefinitely). These bound the worst case
+		// without affecting any real request this demo's API makes, which
+		// all complete in well under a second even under injected chaos.
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	log.Printf("minispanner listening on %s (report path: %s)", *addr, *reportPath)

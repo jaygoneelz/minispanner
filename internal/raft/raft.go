@@ -42,6 +42,27 @@ const (
 	heartbeatInterval = 50 * time.Millisecond
 )
 
+// noOpCommand is the payload proposed once, immediately, whenever a node
+// becomes leader (see becomeLeaderLocked's callers and proposeNoOpAsLeader).
+// Per the standard Raft §8 concern, a freshly elected leader cannot safely
+// expose (advance its commit index past) entries its *predecessor* already
+// committed in an earlier term until it has committed something of its own
+// current term — committing an earlier-term entry directly, without a
+// later current-term entry also committed, can be undone by a conflicting
+// leader in a scenario the Raft paper walks through in detail. Proposing
+// this no-op the moment a node becomes leader, rather than waiting for the
+// next real write, is what lets prior-term entries become visible promptly
+// instead of sitting uncommitted-from-this-term's-perspective until some
+// client happens to write again.
+//
+// This is deliberately just an opaque byte string raft itself assigns no
+// further meaning to: onCommit callbacks (e.g. internal/txn.Coordinator's)
+// decode every committed entry's Command as their own envelope format and
+// silently drop whatever fails to decode as one of their known kinds, which
+// this value is built to do reliably (it is not valid gob for any of
+// those shapes).
+var noOpCommand = []byte("minispanner:raft-noop")
+
 // Transport is how a RaftNode sends RPCs to peers. The real (in-process,
 // chaos-capable) implementation lives in a later task; tests use a fake.
 type Transport interface {
@@ -115,6 +136,12 @@ type RaftNode struct {
 	resetCh  chan struct{}
 	stopCh   chan struct{}
 	stopOnce sync.Once
+
+	// dataDir is the directory persistLocked writes this node's persisted
+	// state file to (and LoadRaftNode reads it back from). Empty means the
+	// process's current working directory, matching this node's historical
+	// behavior. Set via LoadRaftNode; a plain NewRaftNode leaves it empty.
+	dataDir string
 }
 
 // NewRaftNode creates a Raft node in the Follower role.
@@ -267,10 +294,15 @@ func (n *RaftNode) startElection() {
 
 	if votes >= majority {
 		n.mu.Lock()
+		becameLeader := false
 		if n.role == Candidate && n.currentTerm == term {
 			n.becomeLeaderLocked()
+			becameLeader = true
 		}
 		n.mu.Unlock()
+		if becameLeader {
+			n.proposeNoOpAsLeader()
+		}
 		return
 	}
 
@@ -282,6 +314,7 @@ func (n *RaftNode) startElection() {
 	}
 
 	var wg sync.WaitGroup
+	becameLeaderInLoop := false
 	for _, peer := range peers {
 		peer := peer
 		wg.Add(1)
@@ -312,11 +345,16 @@ func (n *RaftNode) startElection() {
 				votes++
 				if votes >= majority {
 					n.becomeLeaderLocked()
+					becameLeaderInLoop = true
 				}
 			}
 		}()
 	}
 	wg.Wait()
+
+	if becameLeaderInLoop {
+		n.proposeNoOpAsLeader()
+	}
 }
 
 // becomeLeaderLocked transitions the node to Leader and resets per-peer
@@ -330,6 +368,17 @@ func (n *RaftNode) becomeLeaderLocked() {
 		n.nextIndex[p] = next
 		n.matchIndex[p] = 0
 	}
+}
+
+// proposeNoOpAsLeader proposes noOpCommand through the normal Propose path.
+// It must be called without n.mu held (Propose takes it itself), which is
+// why both of becomeLeaderLocked's callers release n.mu before calling this.
+// A failure (this node loses leadership again before Propose runs) is
+// silently ignored: there is no caller waiting on this specific proposal,
+// and the next election (or this node regaining leadership later) will
+// simply try again.
+func (n *RaftNode) proposeNoOpAsLeader() {
+	n.Propose(noOpCommand)
 }
 
 // HandleRequestVote handles an incoming RequestVote RPC.

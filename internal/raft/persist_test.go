@@ -2,6 +2,7 @@ package raft
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -43,7 +44,7 @@ func TestRestart_PreservesTermVoteAndLog(t *testing.T) {
 		t.Fatalf("Persist failed: %v", err)
 	}
 
-	loaded, err := LoadRaftNode("A", []string{"B", "C"}, transport)
+	loaded, err := LoadRaftNode("A", []string{"B", "C"}, transport, "")
 	if err != nil {
 		t.Fatalf("LoadRaftNode failed: %v", err)
 	}
@@ -78,10 +79,66 @@ func TestRestart_PreservesTermVoteAndLog(t *testing.T) {
 	}
 }
 
+// TestPersist_UsesDataDirNotCWD is the regression test for Review Focus
+// finding C3: Persist must write to (and LoadRaftNode must read from) the
+// directory passed in, not the process's current working directory,
+// regardless of what that happens to be set to. It deliberately does NOT
+// chdir (unlike withTempPersistDir), proving the file lands under dataDir
+// even while cwd is left wherever the test binary's cwd already was.
+func TestPersist_UsesDataDirNotCWD(t *testing.T) {
+	dataDir := t.TempDir()
+
+	transport := newFakeTransport()
+	n := NewRaftNode("A", nil, transport)
+	transport.register(n)
+	n.dataDir = dataDir
+
+	n.mu.Lock()
+	n.currentTerm = 7
+	n.votedFor = "A"
+	n.mu.Unlock()
+
+	if err := n.Persist(); err != nil {
+		t.Fatalf("Persist failed: %v", err)
+	}
+
+	if _, err := os.Stat(persistFilePath(dataDir, "A")); err != nil {
+		t.Fatalf("expected persisted file under dataDir, stat failed: %v", err)
+	}
+
+	loaded, err := LoadRaftNode("A", nil, transport, dataDir)
+	if err != nil {
+		t.Fatalf("LoadRaftNode failed: %v", err)
+	}
+	if loaded.CurrentTerm() != 7 {
+		t.Fatalf("expected currentTerm=7 restored from dataDir, got %d", loaded.CurrentTerm())
+	}
+}
+
+// TestPersist_CreatesMissingDataDir covers the other half of C3's fix: a
+// data directory that doesn't exist yet (the first-ever startup against a
+// freshly mounted volume, say) must be created rather than making Persist
+// fail or panic.
+func TestPersist_CreatesMissingDataDir(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "nested", "data")
+
+	transport := newFakeTransport()
+	n := NewRaftNode("A", nil, transport)
+	transport.register(n)
+	n.dataDir = dataDir
+
+	if err := n.Persist(); err != nil {
+		t.Fatalf("Persist failed to create missing data dir: %v", err)
+	}
+	if _, err := os.Stat(persistFilePath(dataDir, "A")); err != nil {
+		t.Fatalf("expected persisted file under newly created dataDir: %v", err)
+	}
+}
+
 func TestLoadRaftNode_NoPersistedFile_StartsFresh(t *testing.T) {
 	withTempPersistDir(t)
 
-	n, err := LoadRaftNode("fresh-node", nil, newFakeTransport())
+	n, err := LoadRaftNode("fresh-node", nil, newFakeTransport(), "")
 	if err != nil {
 		t.Fatalf("LoadRaftNode failed: %v", err)
 	}
@@ -110,7 +167,7 @@ func TestHandleRequestVote_PersistsBeforeReplying(t *testing.T) {
 	}
 
 	// Simulate a crash: a brand-new node reloads whatever was persisted.
-	restarted, err := LoadRaftNode("A", nil, transport)
+	restarted, err := LoadRaftNode("A", nil, transport, "")
 	if err != nil {
 		t.Fatalf("LoadRaftNode failed: %v", err)
 	}
@@ -145,7 +202,7 @@ func TestHandleAppendEntries_PersistsLogBeforeReplying(t *testing.T) {
 		t.Fatalf("expected append to succeed, got %+v", reply)
 	}
 
-	restarted, err := LoadRaftNode("A", nil, transport)
+	restarted, err := LoadRaftNode("A", nil, transport, "")
 	if err != nil {
 		t.Fatalf("LoadRaftNode failed: %v", err)
 	}

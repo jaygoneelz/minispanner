@@ -50,6 +50,7 @@ type ciCluster struct {
 	transport *raft.InProcessTransport
 	clock     *truetime.Clock
 	server    *api.Server
+	coord     *txn.Coordinator
 }
 
 func newCICluster(t *testing.T) *ciCluster {
@@ -97,16 +98,17 @@ func newCICluster(t *testing.T) *ciCluster {
 	}
 
 	store := storage.NewMVCCStore()
-	coord := txn.NewCoordinator(leader, store)
 	clock := truetime.NewClock()
 	clock.SetUncertainty(5 * time.Millisecond)
+	coord := txn.NewCoordinator(leader, store, clock)
 
 	return &ciCluster{
 		nodes:     nodes,
 		leaderID:  leaderID,
 		transport: transport,
 		clock:     clock,
-		server:    api.NewServer(leader, store, coord, clock),
+		server:    api.NewServer(store, coord),
+		coord:     coord,
 	}
 }
 
@@ -201,6 +203,17 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	rec := &Recorder{}
 	h := cluster.server.Handler()
 
+	// Run the same closed-timestamp advance loop main.go wires up in the
+	// real binary (see C2/internal/txn.Coordinator.RunClosedTimestampLoop):
+	// without it, this cluster's safeTime would only ever move on a real
+	// write, and since this exported history (and the CI Elle check that
+	// consumes it) is the thing that caught C2's vacuous-reads bug in the
+	// first place, the test fixture needs to exercise the real fix, not a
+	// hand-tuned workaround.
+	stopClosedTS := make(chan struct{})
+	defer close(stopClosedTS)
+	go cluster.coord.RunClosedTimestampLoop(20*time.Millisecond, stopClosedTS)
+
 	// Seed data so the subsequent reads have something to observe.
 	for i := 0; i < 3; i++ {
 		doPut(rec, h, fmt.Sprintf("seed-%d", i), []byte(fmt.Sprintf("v%d", i)))
@@ -269,6 +282,21 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	// Let the partition's auto-heal timer fire before the test (and its
 	// cluster) tears down.
 	time.Sleep(150 * time.Millisecond)
+
+	// Regression guard for C2: a history with zero successful reads makes
+	// Elle's consistency check vacuous (it is then only ever checking write
+	// ordering), so assert directly on the recorded operations that this
+	// never silently regresses back to that state.
+	successfulReads := 0
+	for _, op := range rec.ops {
+		if op.Type == "read" && op.Ok {
+			successfulReads++
+		}
+	}
+	if successfulReads == 0 {
+		t.Fatalf("exported history has zero successful reads; Elle's check would be vacuous (see Review Focus finding C2)")
+	}
+	t.Logf("exported history has %d successful read(s) out of %d total ops", successfulReads, len(rec.ops))
 
 	if err := rec.ExportJSON(ciHistoryPath); err != nil {
 		t.Fatalf("exporting history: %v", err)

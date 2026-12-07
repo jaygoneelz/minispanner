@@ -113,6 +113,36 @@ func (s *MVCCStore) Apply(entry raft.LogEntry) {
 	s.mu.Unlock()
 }
 
+// VersionTimestamps returns the commit timestamps of every version stored
+// for key, in the same increasing order Put maintains them in. It exists
+// mainly to let tests assert directly on version ordering/uniqueness (see
+// internal/txn's monotonic-timestamp regression tests for Review Focus
+// finding C1) without reaching into MVCCStore's unexported fields.
+func (s *MVCCStore) VersionTimestamps(key string) []time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	versions := s.data[key]
+	out := make([]time.Time, len(versions))
+	for i, v := range versions {
+		out[i] = v.commitTS
+	}
+	return out
+}
+
+// AdvanceSafeTime moves safeTime forward to ts, if ts is later than the
+// current safeTime, without writing any key version. This is what lets a
+// "closed timestamp" advance — a committed log entry carrying no writes at
+// all (see internal/txn's Coordinator.maybeAdvanceClosedTimestamp) — push
+// safeTime forward on an otherwise-idle replica, exactly the way a real
+// write's Apply already does as a side effect of applying its version.
+func (s *MVCCStore) AdvanceSafeTime(ts time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ts.After(s.safeTime) {
+		s.safeTime = ts
+	}
+}
+
 // SafeTime returns the commit timestamp of the most recently applied entry:
 // the latest timestamp this replica is certain it has fully applied. A read
 // as-of any timestamp at or before SafeTime is guaranteed to observe every
