@@ -5,4 +5,16 @@ verification/elle/classes/
 verification/elle/.cpcache/
 /internal/chaos/history.json
 /internal/chaos/history_meta.json
-/report/
+
+# report/latest.json IS committed (see .github/workflows/verify.yml's
+# "Commit report/latest.json back to the repo" step and README.md): it is
+# what the deployed dashboard reads at runtime (internal/dashboard's
+# GET /dashboard/report) and what the Dockerfile COPYs into the image.
+# Blanket-ignoring /report/ (the previous rule here) silently broke all
+# three of those — `git add report/latest.json` in CI exited non-zero
+# every run, a fresh clone had no report/ directory for the Dockerfile's
+# COPY to find, and the README's "is committed" claim was simply false
+# (see Review Focus finding C4). Only the other, scratch files CI produces
+# alongside it in the same directory are ignored here.
+/report/elle_report.json
+/report/tlc.log
