@@ -15,10 +15,6 @@ import (
 	"minispanner/internal/txn"
 )
 
-// errNotLeader is returned internally when a PUT's propose callback finds
-// the wrapped RaftNode is not currently the leader.
-var errNotLeader = errors.New("api: raft node is not the leader")
-
 // Server implements the HTTP+JSON client API on top of a single Raft group.
 //
 // Clock sourcing: the spec's task brief lists NewServer's signature as
@@ -31,33 +27,29 @@ var errNotLeader = errors.New("api: raft node is not the leader")
 // bound) across every node's API server, and so tests can inject a
 // low-uncertainty Clock to keep commit-wait fast.
 //
-// Applying PUT writes directly, bypassing RaftNode.OnCommit: a PUT's write
-// is encoded with storage.EncodePutCommand and driven through
-// RaftNode.Propose (inside the CommitWaitWrite callback below), exactly as
-// the task brief describes, so it is replicated through the Raft log like
-// any other write. However, RaftNode exposes only a single OnCommit
-// callback slot, and txn.NewCoordinator claims that slot for its own
-// txnCommand decoding/apply/signaling the moment coord is constructed —
-// before NewServer ever runs. If the PUT path relied on that same OnCommit
-// callback to apply its putCommand-encoded entries to the MVCCStore (as
-// storage.MVCCStore.Apply is designed to do), those entries would instead
-// reach the Coordinator's onCommit, which decodes them as txnCommand values;
-// gob's decoder does not error on a putCommand-shaped payload decoded as a
-// txnCommand (mismatched fields simply come back zero-valued), so the
-// Coordinator would silently treat every PUT as a no-op write-set — the
-// value would never reach the store, and MVCCStore.safeTime (which only
-// advances inside Apply) would never move either, making every subsequent
-// GetIfSafe call look unsafe.
+// PUT goes through the Coordinator, not a direct Apply: RaftNode exposes
+// only a single OnCommit callback slot, and txn.NewCoordinator claims that
+// slot for its own command decoding/apply/signaling the moment coord is
+// constructed — before NewServer ever runs. An earlier version of this
+// handler proposed a storage.EncodePutCommand-encoded entry through node
+// directly and then called store.Apply on it itself, synchronously, from
+// the HTTP handler's own goroutine, once CommitWaitWrite confirmed the
+// propose succeeded. That bypassed the Coordinator's OnCommit and Raft's
+// serialized, in-log-order commit delivery entirely: two concurrent PUTs'
+// direct-Apply calls could land out of commit order, letting
+// MVCCStore.safeTime advance past an entry that had not actually been
+// applied yet — defeating the very stale-read refusal GetIfSafe exists to
+// provide. It also relied on the Coordinator silently no-op'ing a command
+// shape it was never meant to decode (gob's lenient decoding leaves
+// mismatched fields zero-valued instead of erroring), rather than on any
+// real structural guarantee.
 //
-// To get a working PUT path without modifying the storage or txn packages
-// (out of this task's scope) or re-registering OnCommit out from under the
-// Coordinator (which would silently break every POST /txn call waiting on
-// its own commit signal), the PUT handler calls store.Apply directly,
-// synchronously, with the same encoded command it just drove through
-// Propose, once CommitWaitWrite confirms the propose succeeded. This keeps
-// the entry's effect on this replica (value + safeTime) correct and
-// immediately visible to a subsequent GET on the same server, while the
-// Propose call still gives the write its place in the replicated log.
+// This handler instead calls coord.ExecutePut, which proposes the write
+// through the Coordinator's own execMu-serialized, Seq-stamped commit path
+// and applies it exclusively inside the Coordinator's single OnCommit
+// callback, in Raft's own commit order — the same path POST /txn already
+// used. The handler no longer touches store or node.Propose directly at
+// all.
 type Server struct {
 	node  *raft.RaftNode
 	store *storage.MVCCStore
@@ -123,37 +115,19 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var (
-		commitTS time.Time
-		payload  []byte
-		index    uint64
-		term     uint64
-	)
+	var commitTS time.Time
 	err := commit.CommitWaitWrite(s.clock, func(ts time.Time) error {
 		commitTS = ts
-		p, encErr := storage.EncodePutCommand(key, req.Value, ts)
-		if encErr != nil {
-			return encErr
-		}
-		idx, t, isLeader := s.node.Propose(p)
-		if !isLeader {
-			return errNotLeader
-		}
-		payload, index, term = p, idx, t
-		return nil
+		return s.coord.ExecutePut(key, req.Value, ts)
 	})
 	if err != nil {
-		if errors.Is(err, errNotLeader) {
+		if errors.Is(err, txn.ErrNotLeader) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	// See the Server doc comment: applied directly rather than relying on
-	// RaftNode's single OnCommit slot, which the Coordinator already owns.
-	s.store.Apply(raft.LogEntry{Term: term, Index: index, Command: payload})
 
 	writeJSON(w, http.StatusOK, putResponse{CommitTS: commitTS})
 }

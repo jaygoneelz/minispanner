@@ -3,8 +3,10 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -172,6 +174,99 @@ func TestGet_AsOfAheadOfSafeTime_Returns503(t *testing.T) {
 	rec := doRequest(t, h, http.MethodGet, "/kv/anykey?as_of="+future, nil)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 for as_of ahead of safe time, got %d, body %q", rec.Code, rec.Body.String())
+	}
+}
+
+// TestPut_ConcurrentDifferentKeys_NoSafeTimeAheadOfUnappliedWrite is the
+// regression test for the design defect code review flagged in the PUT
+// handler's original direct-Apply path: that path called store.Apply from
+// each HTTP handler goroutine directly, outside the Coordinator's single
+// OnCommit callback and Raft's serialized, in-log-order commit delivery, so
+// two concurrent PUTs' direct-Apply calls could land out of commit order and
+// advance MVCCStore.safeTime past an entry that had not actually been
+// applied yet — defeating GetIfSafe's stale-read refusal for exactly the key
+// whose write raced behind.
+//
+// This test drives many concurrent PUTs, on distinct keys, through the real
+// HTTP handler with real goroutines (no test-level mutex serializing them),
+// and then checks the specific invariant the bug violated: for every single
+// PUT that completed with a given commit_ts, a GetIfSafe at that same
+// commit_ts must report both safe==true and the correct value. Under the old
+// bug, a goroutine whose own write had not yet reached store.Apply could
+// still observe safe==true (because some *other*, concurrently-applied
+// PUT's higher commitTS had already pushed safeTime past it) while its own
+// key was not yet found — the exact "safe:true when it shouldn't be"
+// violation this asserts can't happen. It can't happen in the fixed design
+// because ExecutePut only returns once its own entry has been applied (see
+// Coordinator.applyWrites: safeTime is advanced in the same onCommit
+// invocation that applies the value and signals completion), so by
+// construction safeTime is never ahead of the PUT whose response the test
+// just received.
+func TestPut_ConcurrentDifferentKeys_NoSafeTimeAheadOfUnappliedWrite(t *testing.T) {
+	s := newTestServer(t)
+	h := s.Handler()
+
+	const n = 20
+	type result struct {
+		key      string
+		value    string
+		commitTS time.Time
+	}
+	results := make([]result, n)
+
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := fmt.Sprintf("key-%d", i)
+			value := fmt.Sprintf("value-%d", i)
+
+			rec := doRequest(t, h, http.MethodPut, "/kv/"+key, putRequest{Value: []byte(value)})
+			if rec.Code != http.StatusOK {
+				t.Errorf("PUT %s returned %d, body %q", key, rec.Code, rec.Body.String())
+				return
+			}
+			var resp putResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Errorf("decoding PUT %s response: %v", key, err)
+				return
+			}
+			results[i] = result{key: key, value: value, commitTS: resp.CommitTS}
+
+			// Check this write's own visibility immediately, from the same
+			// goroutine that just completed it, while every other PUT
+			// goroutine is still racing concurrently — this is the window
+			// in which the old bug's safeTime-ahead-of-unapplied-write
+			// defect could be observed.
+			asOf := resp.CommitTS.Format(time.RFC3339Nano)
+			getRec := doRequest(t, h, http.MethodGet, "/kv/"+key+"?as_of="+asOf, nil)
+			if getRec.Code != http.StatusOK {
+				t.Errorf("GET %s as_of=own commit_ts returned %d, body %q (safeTime reported unsafe for a write whose own commit this is)", key, getRec.Code, getRec.Body.String())
+				return
+			}
+			var getResp getResponse
+			if err := json.Unmarshal(getRec.Body.Bytes(), &getResp); err != nil {
+				t.Errorf("decoding GET %s response: %v", key, err)
+				return
+			}
+			if !getResp.Found || string(getResp.Value) != value {
+				t.Errorf("GET %s as_of=own commit_ts: expected found=true value=%q, got found=%v value=%q (safeTime advanced past this key's own commit before it was applied)", key, value, getResp.Found, getResp.Value)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Re-check every key after all concurrent PUTs have settled, as a
+	// second, independent pass over the same invariant.
+	for _, r := range results {
+		value, found, safe := s.store.GetIfSafe(r.key, r.commitTS)
+		if !safe {
+			t.Fatalf("post-hoc GetIfSafe(%s, own commit_ts) returned safe=false", r.key)
+		}
+		if !found || string(value) != r.value {
+			t.Fatalf("post-hoc GetIfSafe(%s, own commit_ts): expected found=true value=%q, got found=%v value=%q", r.key, r.value, found, value)
+		}
 	}
 }
 
