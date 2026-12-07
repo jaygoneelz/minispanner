@@ -1,3 +1,5 @@
 /minispanner
 *.test
 minispanner-raft-*.json
+verification/elle/classes/
+verification/elle/.cpcache/
