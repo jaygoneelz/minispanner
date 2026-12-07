@@ -132,3 +132,55 @@ func TestMajorityPartition_MajoritySideKeepsCommitting_MinoritySideStalls(t *tes
 	default:
 	}
 }
+
+// TestIdleCluster_LeaderHeartbeatPreventsSpuriousElections proves the
+// heartbeat fix: with a stable leader and zero Propose calls, waiting well
+// past one election-timeout window must not cause the leader to lose
+// leadership or its term to climb. Before the fix, no periodic
+// AppendEntries was ever sent while idle, so every follower's election
+// timer eventually fired unopposed and the term climbed repeatedly.
+func TestIdleCluster_LeaderHeartbeatPreventsSpuriousElections(t *testing.T) {
+	nodes, _ := newTestCluster("A", "B", "C")
+
+	for _, n := range nodes {
+		n.Start()
+	}
+	defer func() {
+		for _, n := range nodes {
+			n.Stop()
+		}
+	}()
+
+	var leader *RaftNode
+	var leaderID string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for id, n := range nodes {
+			if n.Role() == Leader {
+				leader = n
+				leaderID = id
+				break
+			}
+		}
+		if leader != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leader == nil {
+		t.Fatalf("expected a leader to be elected within the deadline")
+	}
+	termAfterElection := leader.CurrentTerm()
+
+	// Wait well past one election-timeout window (2-3x electionTimeoutMax)
+	// with zero Propose calls. A correct implementation's leader heartbeats
+	// keep resetting every follower's timer, so nothing should change.
+	time.Sleep(3 * electionTimeoutMax)
+
+	if nodes[leaderID].Role() != Leader {
+		t.Fatalf("expected %s to still be leader after an idle period, got role %v", leaderID, nodes[leaderID].Role())
+	}
+	if got := nodes[leaderID].CurrentTerm(); got != termAfterElection {
+		t.Fatalf("expected term to stay at %d through an idle period (no spurious elections), got %d", termAfterElection, got)
+	}
+}

@@ -34,6 +34,12 @@ func (r Role) String() string {
 const (
 	electionTimeoutMin = 150 * time.Millisecond
 	electionTimeoutMax = 300 * time.Millisecond
+
+	// heartbeatInterval is how often a leader sends an otherwise-empty
+	// AppendEntries to each peer when it has nothing new to replicate.
+	// Per the Raft paper, this must be well under the election timeout so
+	// followers' timers reliably get reset before they fire.
+	heartbeatInterval = 50 * time.Millisecond
 )
 
 // Transport is how a RaftNode sends RPCs to peers. The real (in-process,
@@ -169,8 +175,23 @@ func (n *RaftNode) Stop() {
 }
 
 func (n *RaftNode) runLoop() {
+	// The heartbeat ticker is independent of the election timer below: its
+	// case neither reads nor resets the election timer, so a tick never
+	// extends or restarts a follower's own timeout. It is what lets a
+	// leader with nothing to Propose still send periodic empty
+	// AppendEntries to every peer (via the normal
+	// broadcastToPeers/replicateToPeer machinery), which in turn is what
+	// keeps followers' election timers getting reset via signalReset in
+	// HandleAppendEntries. Tied to runLoop's lifetime, it stops as soon as
+	// this node is stopped, and a tick is simply a no-op whenever the node
+	// isn't currently leader.
+	heartbeat := time.NewTicker(heartbeatInterval)
+	defer heartbeat.Stop()
+
+	timer := time.NewTimer(randomElectionTimeout())
+	defer timer.Stop()
+
 	for {
-		timer := time.NewTimer(randomElectionTimeout())
 		select {
 		case <-timer.C:
 			n.mu.Lock()
@@ -179,12 +200,25 @@ func (n *RaftNode) runLoop() {
 			if role != Leader {
 				go n.startElection()
 			}
+			timer.Reset(randomElectionTimeout())
 		case <-n.resetCh:
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(randomElectionTimeout())
+		case <-heartbeat.C:
+			n.mu.Lock()
+			role := n.role
+			term := n.currentTerm
+			peers := append([]string(nil), n.peers...)
+			n.mu.Unlock()
+			if role == Leader {
+				go n.broadcastToPeers(peers, term)
 			}
 		case <-n.stopCh:
-			timer.Stop()
 			return
 		}
 	}
