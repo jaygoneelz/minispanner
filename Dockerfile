@@ -29,6 +29,13 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
     -o /out/minispanner ./cmd/minispanner
 
+# The runtime stage's distroless/static-debian12 base has no shell and no
+# coreutils, so a /data directory for the nonroot runtime user can't be
+# created or chowned there with a RUN step. It is created empty here, in the
+# builder stage (which does have a shell), and copied into the runtime stage
+# below with COPY --chown, which needs no shell on either side.
+RUN mkdir -p /out/data
+
 # Runtime stage: a minimal, non-root image with just the binary and the
 # files it reads from disk at startup.
 #
@@ -60,6 +67,17 @@ COPY --from=builder /out/minispanner /app/minispanner
 # repo root in local/dev use.
 COPY report/latest.json /app/report/latest.json
 
+# /data is where Raft persistence (internal/raft/persist.go) reads and
+# writes each node's state file, via the -data-dir flag set below in CMD.
+# It must already be owned by the nonroot user BEFORE `USER nonroot` takes
+# effect below: Review Focus finding C3 was exactly this container
+# crash-looping because persistLocked's first write landed in a
+# CWD-relative path under the root-owned /app WORKDIR while running as
+# nonroot, which panicked on the resulting permission error. Owning and
+# using a dedicated, writable /data instead (rather than /app) closes that
+# regardless of what WORKDIR happens to be.
+COPY --from=builder --chown=nonroot:nonroot /out/data /data
+
 # Matches the Go server's default listen address (main.go's -addr flag
 # defaults to ":8080") and fly.toml's internal_port.
 EXPOSE 8080
@@ -67,3 +85,11 @@ EXPOSE 8080
 USER nonroot:nonroot
 
 ENTRYPOINT ["/app/minispanner"]
+# CMD supplies default flags to ENTRYPOINT's exec form (Docker appends CMD's
+# args when ENTRYPOINT is exec-form); passing -data-dir here, rather than
+# hardcoding /data as main.go's own flag default, keeps `go run
+# ./cmd/minispanner` from the repo root (and every existing test) writing to
+# the working directory as before, while the deployed container always gets
+# the chowned, writable directory above. `docker run ... -data-dir=/other`
+# still overrides it.
+CMD ["-data-dir=/data"]
