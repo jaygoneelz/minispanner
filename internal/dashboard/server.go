@@ -174,12 +174,8 @@ func (s *DashboardServer) handleReport(w http.ResponseWriter, r *http.Request) {
 }
 
 // maxChaosDuration caps how long a single dashboard-triggered partition or
-// clock-skew injection can last. Without a ceiling, a caller passing a very
-// large duration string (e.g. "876000h") would partition the cluster, or
-// slow one node's commit-wait, for what is effectively forever from an
-// operator's perspective — a public, unauthenticated chaos endpoint should
-// not be able to wedge a live demo cluster that only a process restart can
-// recover from. Review Focus finding I4.
+// clock-skew injection can last, so the public chaos endpoints cannot wedge
+// the demo cluster indefinitely.
 const maxChaosDuration = 5 * time.Minute
 
 // parseChaosDuration parses a dashboard chaos-injection duration string and

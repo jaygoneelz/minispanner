@@ -5,7 +5,7 @@
 (System/setProperty "java.awt.headless" "true")
 
 (ns check
-  "Reads a MiniSpanner chaos-history JSON file (Task 12's ExportJSON shape),
+  "Reads a MiniSpanner chaos-history JSON file (the shape written by chaos.History.ExportJSON),
   converts it into Elle's expected history/operation format, runs Elle's
   rw-register (write-read register) consistency checker over it, and writes
   a {commit, opCount, partitionsInjected, violations} report as JSON.
@@ -38,7 +38,7 @@
       (catch Exception _ b64))))
 
 (defn- op->events
-  "Converts one Task-12 JSON operation map (with :type, :key, :value, :start,
+  "Converts one JSON operation map (with :type, :key, :value, :start,
   :end, :ok) into a pair of Elle event maps: an :invoke and its matching
   :ok/:fail completion. `process` is a per-operation process id -- since the
   input history carries no client/process identity, we give every operation
@@ -60,7 +60,7 @@
      {:type (if ok :ok :fail), :process process, :f f, :value [complete-mop], :time end-t}]))
 
 (defn- ops->elle-history
-  "Converts the full vector of Task-12 operations into a jepsen.history
+  "Converts the full vector of operations into a jepsen.history
   History, in true chronological order (invokes sorted by start time,
   completions by end time; ties break invoke-before-completion), which is
   what Elle's realtime-graph relies on -- it reads dependency order off the
@@ -100,10 +100,8 @@
         commit   (-> (shell/sh "git" "rev-parse" "HEAD") :out str/trim)
         report   {:commit commit
                   :opCount (count ops)
-                  ;; Task 12's JSON history shape carries no fault-injection
-                  ;; metadata, so this checker can't recover it from the
-                  ;; input file; a future task that threads that info through
-                  ;; would populate this properly.
+                  ;; The history JSON carries no fault-injection metadata,
+                  ;; so this is always 0 here.
                   :partitionsInjected 0
                   :violations violations}]
     (spit report-path (json/write-str report))

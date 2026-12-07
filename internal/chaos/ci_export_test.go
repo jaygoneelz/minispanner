@@ -203,13 +203,8 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	rec := &Recorder{}
 	h := cluster.server.Handler()
 
-	// Run the same closed-timestamp advance loop main.go wires up in the
-	// real binary (see C2/internal/txn.Coordinator.RunClosedTimestampLoop):
-	// without it, this cluster's safeTime would only ever move on a real
-	// write, and since this exported history (and the CI Elle check that
-	// consumes it) is the thing that caught C2's vacuous-reads bug in the
-	// first place, the test fixture needs to exercise the real fix, not a
-	// hand-tuned workaround.
+	// Run the closed-timestamp loop main.go runs, so safe time advances
+	// between writes the way it does in the real binary.
 	stopClosedTS := make(chan struct{})
 	defer close(stopClosedTS)
 	go cluster.coord.RunClosedTimestampLoop(20*time.Millisecond, stopClosedTS)
@@ -244,7 +239,7 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	// Widen cluster.clock's uncertainty directly — the same Clock instance
 	// wired into cluster.server (via api.NewServer) and so into every PUT's
 	// commit-wait — rather than through harness.InjectSkew: InjectSkew now
-	// auto-reverts after its given duration (Review Focus finding I4), using
+	// auto-reverts after its given duration, using
 	// that same duration as both the new uncertainty and how long it stays
 	// in effect, which would revert this skew partway through the very wait
 	// this test measures below. harness.InjectSkew's own auto-revert
@@ -289,7 +284,7 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	// cluster) tears down.
 	time.Sleep(150 * time.Millisecond)
 
-	// Regression guard for C2: a history with zero successful reads makes
+	// A history with zero successful reads makes
 	// Elle's consistency check vacuous (it is then only ever checking write
 	// ordering), so assert directly on the recorded operations that this
 	// never silently regresses back to that state.
@@ -300,7 +295,7 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 		}
 	}
 	if successfulReads == 0 {
-		t.Fatalf("exported history has zero successful reads; Elle's check would be vacuous (see Review Focus finding C2)")
+		t.Fatalf("exported history has zero successful reads; Elle's check would be vacuous")
 	}
 	t.Logf("exported history has %d successful read(s) out of %d total ops", successfulReads, len(rec.ops))
 

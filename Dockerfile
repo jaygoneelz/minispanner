@@ -1,14 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Builder stage: compiles the minispanner binary.
-#
-# The task brief suggests golang:1.23 as the builder base, but this repo's
-# go.mod declares `go 1.24.7` (go.mod is the source of truth for the module's
-# minimum toolchain). Building this module with a golang:1.23 image would
-# either fail outright or force an implicit toolchain download at build time,
-# which defeats the point of pinning a builder image. golang:1.24 is used
-# instead so the builder's Go toolchain already satisfies go.mod without any
-# extra download.
+# Builder stage: compiles the minispanner binary. golang:1.24 matches the
+# `go 1.24.7` in go.mod, so no toolchain download happens at build time.
 FROM golang:1.24-bookworm AS builder
 
 WORKDIR /src
@@ -37,12 +30,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
 RUN mkdir -p /out/data
 
 # Runtime stage: a minimal, non-root image with just the binary and the
-# files it reads from disk at startup.
-#
-# distroless/static is used (not distroless/base, which the brief mentions
-# as an alternative): the binary is CGO_ENABLED=0 and has no need of libc,
-# and static is the smaller, more minimal of the two distroless images for a
-# pure static Go binary.
+# files it reads from disk at startup. distroless/static is enough because
+# the binary is CGO_ENABLED=0 and needs no libc.
 FROM gcr.io/distroless/static-debian12:nonroot AS runtime
 
 WORKDIR /app
@@ -57,25 +46,14 @@ COPY --from=builder /out/minispanner /app/minispanner
 # exactly what makes the dashboard's static assets independent of the
 # container's filesystem layout.
 #
-# report/latest.json DOES need to be present on disk at runtime: Task 16's
-# dashboard reads it from disk per request (os.ReadFile), by design, so it
-# always reflects the most recently committed report rather than a
-# build-time snapshot baked into the binary. main.go's default -report flag
-# value ("report/latest.json") is a path relative to the process's working
-# directory, so it is copied here to that same relative path under /app -
-# the same assumption that holds for `go run ./cmd/minispanner` from the
-# repo root in local/dev use.
+# report/latest.json is read from disk per request by the dashboard, so it
+# is copied to the path main.go's -report flag defaults to (relative to the
+# /app working directory).
 COPY report/latest.json /app/report/latest.json
 
-# /data is where Raft persistence (internal/raft/persist.go) reads and
-# writes each node's state file, via the -data-dir flag set below in CMD.
-# It must already be owned by the nonroot user BEFORE `USER nonroot` takes
-# effect below: Review Focus finding C3 was exactly this container
-# crash-looping because persistLocked's first write landed in a
-# CWD-relative path under the root-owned /app WORKDIR while running as
-# nonroot, which panicked on the resulting permission error. Owning and
-# using a dedicated, writable /data instead (rather than /app) closes that
-# regardless of what WORKDIR happens to be.
+# /data holds each node's Raft state file (see the -data-dir flag in CMD).
+# It is owned by nonroot because /app is root-owned and the process runs as
+# nonroot, so persistence cannot write there.
 COPY --from=builder --chown=nonroot:nonroot /out/data /data
 
 # Matches the Go server's default listen address (main.go's -addr flag

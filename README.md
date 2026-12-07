@@ -6,15 +6,6 @@ multi-key transactions, a chaos-injection harness, and two independent
 correctness-verification paths (TLA+/TLC and Jepsen's Elle) — all served
 from one Go binary with a live operator dashboard.
 
-This project exists to demonstrate the things FAANG-style hiring for
-gameplay/backend/distributed-systems roles explicitly rewards: documented
-architecture trade-offs, handled failure modes, and real correctness
-evidence, built on the same formal-methods practice AWS publicly uses for
-DynamoDB/S3 and the same Jepsen/Elle tooling the industry uses to certify
-real databases — not a novel product, and not a tutorial clone. See
-`docs/superpowers/specs/2026-12-06-minispanner-design.md` for the full
-design spec.
-
 ## Architecture
 
 ```
@@ -45,14 +36,23 @@ design spec.
 ```
 
 **Write path:** client -> gateway -> Raft leader's Coordinator assigns a
-commit timestamp (`TT.Now()`'s latest bound, made strictly monotonic
-relative to every timestamp that Coordinator has assigned before) ->
+commit timestamp (`TT.Now()`'s latest bound, raised if needed to stay
+strictly after every timestamp already applied, including ones assigned by
+earlier leaders) ->
 propose and replicate to majority -> commit-wait until `earliest >
 commit_ts` -> ack client. The commit timestamp is assigned *before*
 replication, not after: assigning it is what fixes the order writes are
 proposed and applied in, and the replicate step and commit-wait's
 uncertainty-clearing can (and do) happen concurrently with other writes'
 own timestamp assignment, not serially after it.
+
+**Leader readiness:** every new leader appends a no-op as the first entry
+of its term. Until that no-op has been applied locally, the leader's store
+may still be missing writes its predecessor committed, so its Coordinator
+refuses reads, writes, and timestamp assignment (`503`, "leader not yet
+ready") rather than serve stale state. In practice this window is a few
+milliseconds after an election; callers wait up to 2s before getting the
+error.
 
 **Read path:** client specifies a past timestamp, or omits one entirely to
 get the leader's own most recent safe snapshot. All client requests
@@ -267,7 +267,10 @@ discover by reading the code closely:
   to completion, not on a point-in-time snapshot being loaded instantly.
 - **No log compaction or snapshotting.** The Raft log and the MVCC store
   both keep every entry/version forever; nothing truncates or compacts
-  them. Measured persist cost by log size: 2MB → 28ms, 14MB → 72ms, 48MB →
+  them. Heartbeats do not touch disk, but every log entry is persisted on
+  every node, and an idle leader still adds one closed-timestamp entry
+  every 2 seconds (about 43,000 entries a day). Measured persist cost by
+  log size: 2MB → 28ms, 14MB → 72ms, 48MB →
   279ms — all while holding the node's main lock, which will eventually
   push persist time past the 150-300ms election timeout and reintroduce
   the same spurious-election problem the leader heartbeat fix solved, just

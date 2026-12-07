@@ -120,10 +120,8 @@ func (s *MVCCStore) Apply(entry raft.LogEntry) {
 }
 
 // VersionTimestamps returns the commit timestamps of every version stored
-// for key, in the same increasing order Put maintains them in. It exists
-// mainly to let tests assert directly on version ordering/uniqueness (see
-// internal/txn's monotonic-timestamp regression tests for Review Focus
-// finding C1) without reaching into MVCCStore's unexported fields.
+// for key, in the same increasing order Put maintains them in. Used by tests
+// to check version ordering without reaching into unexported fields.
 func (s *MVCCStore) VersionTimestamps(key string) []time.Time {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
