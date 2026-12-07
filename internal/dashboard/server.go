@@ -5,7 +5,9 @@
 package dashboard
 
 import (
+	"embed"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"os"
 	"time"
@@ -15,6 +17,15 @@ import (
 	"minispanner/internal/storage"
 	"minispanner/internal/truetime"
 )
+
+// staticFS embeds the dashboard's static frontend (Task 17:
+// index.html/app.js/styles.css) into the binary, so Handler can serve it
+// regardless of the process's working directory — unlike defaultReportPath,
+// which intentionally reads from disk at request time so it always reflects
+// the latest CI-committed report.
+//
+//go:embed static
+var staticFS embed.FS
 
 // defaultReportPath is where report/latest.json lives relative to the
 // binary's working directory, per Task 15: CI commits the combined
@@ -82,13 +93,32 @@ func (s *DashboardServer) SetReportPath(path string) {
 }
 
 // Handler returns the server's http.Handler, routing the dashboard's four
-// endpoints.
+// API endpoints plus the static frontend (Task 17) that consumes them.
+//
+// Task 16 left Handler with no static-file route at all — only the four API
+// endpoints below — which left no way for a browser to actually load the
+// page Task 17 builds. Per this task's brief and ruling, Handler now also
+// serves internal/dashboard/static (index.html, app.js, styles.css) at "/"
+// via http.FileServerFS over the embedded staticFS. The four
+// "METHOD /path"-patterned routes registered first take precedence over the
+// bare "/" pattern in Go's ServeMux regardless of registration order, so
+// this addition cannot shadow any existing API route.
 func (s *DashboardServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /dashboard/state", s.handleState)
 	mux.HandleFunc("GET /dashboard/report", s.handleReport)
 	mux.HandleFunc("POST /dashboard/chaos/partition", s.handleChaosPartition)
 	mux.HandleFunc("POST /dashboard/chaos/skew", s.handleChaosSkew)
+
+	staticRoot, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		// staticFS is compiled in via go:embed static; a missing "static"
+		// subtree is a build-time packaging bug, not a runtime condition to
+		// recover from.
+		panic("dashboard: embedded static assets missing: " + err.Error())
+	}
+	mux.Handle("/", http.FileServerFS(staticRoot))
+
 	return mux
 }
 
