@@ -3,3 +3,6 @@
 minispanner-raft-*.json
 verification/elle/classes/
 verification/elle/.cpcache/
+/internal/chaos/history.json
+/internal/chaos/history_meta.json
+/report/

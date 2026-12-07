@@ -18,3 +18,53 @@ jobs:
 
       - name: Test
         run: go test ./...
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Clojure CLI
+        run: |
+          curl -L -O https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
+          chmod +x linux-install.sh
+          sudo ./linux-install.sh
+          rm linux-install.sh
+          clojure -Sdescribe
+
+      - name: Install TLA+ tools
+        run: |
+          mkdir -p tools
+          curl -L -o tools/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+
+      - name: Export chaos history (gets/puts/txns, partition + skew)
+        run: go test ./internal/chaos/... -run TestChaosSuite_ExportsHistoryForCI -v
+
+      - name: Run TLC against minispanner.tla
+        id: tlc
+        run: |
+          mkdir -p report
+          set -o pipefail
+          java -jar tools/tla2tools.jar verification/minispanner.tla -config verification/minispanner.cfg -deadlock -workers auto \
+            | tee report/tlc.log
+
+      - name: Run Elle check against the exported history
+        run: |
+          cd verification/elle
+          clojure -M check.clj \
+            "$GITHUB_WORKSPACE/internal/chaos/history.json" \
+            "$GITHUB_WORKSPACE/report/elle_report.json"
+
+      - name: Combine TLC + Elle + chaos metadata into report/latest.json
+        run: |
+          go run ./cmd/combinereport \
+            -elle-report report/elle_report.json \
+            -chaos-meta internal/chaos/history_meta.json \
+            -tlc-log report/tlc.log \
+            -out report/latest.json
+          cat report/latest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verification-report
+          path: report/latest.json
