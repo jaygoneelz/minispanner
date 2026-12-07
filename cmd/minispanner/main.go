@@ -1,7 +1,170 @@
+// Command minispanner runs a single-process, three-node MiniSpanner cluster:
+// each node is a RaftNode + TrueTime Clock + MVCCStore + txn.Coordinator,
+// wired to its peers through one in-process transport, with the HTTP+JSON
+// client API and the operator dashboard served together on one http.Server.
+//
+// Per the spec's Section 7 deployment model, all three simulated nodes run
+// as goroutines in this one binary; inter-node RPCs go through
+// raft.InProcessTransport (not real sockets), which is also what lets the
+// chaos harness drop/delay specific node pairs deterministically.
 package main
 
-import "fmt"
+import (
+	"flag"
+	"log"
+	"net/http"
+	"time"
+
+	"minispanner/internal/api"
+	"minispanner/internal/chaos"
+	"minispanner/internal/dashboard"
+	"minispanner/internal/raft"
+	"minispanner/internal/storage"
+	"minispanner/internal/truetime"
+	"minispanner/internal/txn"
+)
+
+// clockUncertainty is the simulated TrueTime half-width applied to every
+// node's Clock. truetime.NewClock defaults to zero uncertainty, which makes
+// commit.CommitWaitWrite a no-op (it waits until earliest > commit_ts, and
+// with zero uncertainty earliest == latest == commit_ts already). 75ms is a
+// plausible simulated clock-uncertainty bound for this demo: large enough
+// that commit-wait is visibly doing something (and that the dashboard's
+// clock-skew injection control has real room to widen it further), small
+// enough that it doesn't make every write feel sluggish.
+const clockUncertainty = 75 * time.Millisecond
 
 func main() {
-	fmt.Println("minispanner: scaffold ok")
+	addr := flag.String("addr", ":8080", "HTTP listen address for the API + dashboard")
+	reportPath := flag.String("report", "report/latest.json", "path to the CI-produced verification report (Task 15/16)")
+	flag.Parse()
+
+	ids := []string{"A", "B", "C"}
+
+	// RaftNode and InProcessTransport are circularly dependent: a node needs
+	// a Transport to be constructed, but InProcessTransport needs the full
+	// node map to wire each node's transport field. This is resolved the
+	// same way the raft/api/txn/dashboard/chaos test suites all do it (see
+	// e.g. internal/api/server_test.go's newTestServer): construct every
+	// RaftNode with a nil transport first, then hand the completed map to
+	// NewInProcessTransport, which back-fills each node's transport.
+	nodes := make(map[string]*raft.RaftNode, len(ids))
+	for _, id := range ids {
+		var peers []string
+		for _, other := range ids {
+			if other != id {
+				peers = append(peers, other)
+			}
+		}
+		nodes[id] = raft.NewRaftNode(id, peers, nil)
+	}
+	transport := raft.NewInProcessTransport(nodes)
+	harness := chaos.NewHarness(transport)
+
+	// One MVCCStore and one TrueTime Clock per node: each node applies its
+	// own committed entries to its own store (see below), and the
+	// dashboard's clock-skew injection and replication-lag reporting both
+	// need a real, independent Clock/Store per node rather than one shared
+	// instance.
+	stores := make(map[string]*storage.MVCCStore, len(ids))
+	clocks := make(map[string]*truetime.Clock, len(ids))
+	for _, id := range ids {
+		stores[id] = storage.NewMVCCStore()
+		clock := truetime.NewClock()
+		clock.SetUncertainty(clockUncertainty)
+		clocks[id] = clock
+	}
+
+	// Every node gets its own txn.Coordinator, which claims that node's
+	// single OnCommit slot (see internal/txn's Coordinator doc comment) and
+	// applies every committed entry — transactions and single-key PUTs
+	// alike — to that node's own MVCCStore in Raft's own commit order. This
+	// isn't just the leader: a follower that later becomes leader (after a
+	// crash or partition heals) needs its own Coordinator already wired up
+	// and its own store already caught up, so every node is symmetric here.
+	// Each node also gets its own api.Server wrapping that same
+	// node/store/coordinator/clock, so a request can be served by whichever
+	// node is currently leader.
+	coords := make(map[string]*txn.Coordinator, len(ids))
+	apiServers := make(map[string]*api.Server, len(ids))
+	for _, id := range ids {
+		coord := txn.NewCoordinator(nodes[id], stores[id])
+		coords[id] = coord
+		apiServers[id] = api.NewServer(nodes[id], stores[id], coord, clocks[id])
+	}
+
+	for _, n := range nodes {
+		n.Start()
+	}
+
+	log.Printf("waiting for initial leader election among %v", ids)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		leaderFound := false
+		for _, n := range nodes {
+			if n.Role() == raft.Leader {
+				leaderFound = true
+				break
+			}
+		}
+		if leaderFound {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for id, n := range nodes {
+		if n.Role() == raft.Leader {
+			log.Printf("initial leader: %s (term %d)", id, n.CurrentTerm())
+		}
+	}
+
+	dash := dashboard.NewDashboardServer(nodes, stores, clocks, harness)
+	dash.SetReportPath(*reportPath)
+
+	// The client API's PUT/GET/txn handlers only work against the current
+	// Raft leader (writes must Propose through it; reads could in principle
+	// go to any replica, but routing every request through the leader keeps
+	// this demo's HTTP surface simple). Since the leader can change at any
+	// time (election, crash, partition), leaderAPIHandler picks whichever
+	// node currently reports Role() == Leader at request time — the same
+	// pattern Task 17's throwaway test harness used — rather than binding
+	// the API permanently to whichever node happened to win the initial
+	// election.
+	leaderAPIHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var best string
+		var bestTerm uint64
+		for _, id := range ids {
+			if nodes[id].Role() == raft.Leader && nodes[id].CurrentTerm() >= bestTerm {
+				best = id
+				bestTerm = nodes[id].CurrentTerm()
+			}
+		}
+		if best == "" {
+			http.Error(w, "no leader available", http.StatusServiceUnavailable)
+			return
+		}
+		apiServers[best].Handler().ServeHTTP(w, r)
+	})
+
+	// Both the client API and the dashboard (state/report/chaos controls
+	// plus its static frontend) are served on one mux behind one
+	// http.Server, per the brief's Step 1 and the spec's Section 7
+	// single-binary deployment model. The three explicit API patterns are
+	// registered first; dash.Handler()'s own bare "/" pattern (serving the
+	// dashboard's four endpoints plus its embedded static frontend) only
+	// ever matches requests none of them claimed.
+	mux := http.NewServeMux()
+	mux.Handle("/kv/", leaderAPIHandler)
+	mux.Handle("/txn", leaderAPIHandler)
+	mux.Handle("/", dash.Handler())
+
+	srv := &http.Server{
+		Addr:    *addr,
+		Handler: mux,
+	}
+
+	log.Printf("minispanner listening on %s (report path: %s)", *addr, *reportPath)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("minispanner: server error: %v", err)
+	}
 }

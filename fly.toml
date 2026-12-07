@@ -1,0 +1,48 @@
+# fly.toml for minispanner.
+#
+# Deployment via `fly deploy` has NOT been run or verified in this sandbox
+# (no Fly.io credentials/daemon reachable here - see Task 18's controller
+# ruling). This file is written for the user to review and run themselves
+# with their own Fly.io account.
+
+app = "minispanner"
+primary_region = "lhr"
+
+[build]
+
+[http_service]
+  # Must match the Go server's listen port: main.go's -addr flag defaults
+  # to ":8080", which is also what the Dockerfile EXPOSEs.
+  internal_port = 8080
+  force_https = true
+
+  # The spec's Section 7 calls for a single always-on service (free-tier
+  # always-on requirement for a live demo dashboard) rather than
+  # scale-to-zero. auto_stop_machines/auto_start_machines default to true in
+  # newer fly.toml schemas, which would let Fly stop the machine when idle
+  # and cold-start it back up on the next request - fine for a typical web
+  # app, but wrong here: a visitor landing on the dashboard with no machine
+  # running would see a cold start instead of the live cluster, and chaos
+  # demos depend on the cluster having been running continuously. Both are
+  # disabled explicitly.
+  auto_stop_machines = false
+  auto_start_machines = false
+
+  # Keep exactly one machine running at all times.
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    # GET / serves the dashboard's static index.html (see
+    # internal/dashboard/server.go's Handler), so it doubles as a cheap
+    # liveness check that both the HTTP server and the embedded static
+    # assets are being served correctly.
+    grace_period = "10s"
+    interval = "15s"
+    method = "GET"
+    path = "/"
+    protocol = "http"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
