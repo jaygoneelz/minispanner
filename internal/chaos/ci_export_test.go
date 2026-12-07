@@ -221,16 +221,42 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	harness.InjectPartition(followers[0], followers[1], 100*time.Millisecond)
 	partitionsInjected := 1
 
-	// Inject one clock-skew event on a standalone clock (the chaos harness's
-	// skew injection is a TrueTime-uncertainty concern, orthogonal to the
-	// live cluster's own commit-wait clock already exercised by every PUT
-	// above).
-	skewClock := truetime.NewClock()
-	harness.InjectSkew(followers[0], skewClock, 250*time.Millisecond)
+	// Baseline: time a put before any skew is injected, at the cluster's
+	// original 5ms uncertainty, so we have something to compare the skewed
+	// put against below.
+	baselineStart := time.Now()
+	doPut(rec, h, "skew-baseline", []byte("before"))
+	baselineElapsed := time.Since(baselineStart)
+
+	// Inject one clock-skew event on cluster.clock itself — the same Clock
+	// instance wired into cluster.server (via api.NewServer) and so into
+	// every PUT's commit-wait (internal/commit.CommitWaitWrite). Widening
+	// its uncertainty here genuinely slows commit-wait on real traffic,
+	// unlike widening an unconnected, throwaway Clock that no in-flight
+	// request ever reads from.
+	harness.InjectSkew(followers[0], cluster.clock, 250*time.Millisecond)
 	skewEventsInjected := 1
 
+	// Prove the skew had a real, observable effect: commit-wait blocks until
+	// the clock's earliest bound passes the commit timestamp (the latest
+	// bound at propose time), so widening uncertainty to 250ms roughly
+	// doubles that wait to ~500ms. Assert the skewed put takes meaningfully
+	// longer than the baseline and clears an absolute floor, so this is a
+	// real timing assertion and not a coincidence of scheduler noise.
+	skewedStart := time.Now()
+	doPut(rec, h, "skew-during", []byte("after"))
+	skewedElapsed := time.Since(skewedStart)
+	t.Logf("commit-wait duration: baseline(5ms uncertainty)=%s skewed(250ms uncertainty)=%s", baselineElapsed, skewedElapsed)
+	if skewedElapsed < 400*time.Millisecond {
+		t.Fatalf("expected skewed put's commit-wait to take at least 400ms (250ms uncertainty roughly doubles commit-wait), got %s", skewedElapsed)
+	}
+	if skewedElapsed < 3*baselineElapsed {
+		t.Fatalf("expected skewed put (%s) to take at least 3x the baseline put (%s), skew injection had no measurable effect", skewedElapsed, baselineElapsed)
+	}
+
 	// Representative load: interleaved puts, gets and a multi-key txn,
-	// running across the injected partition's lifetime.
+	// running across the injected partition's lifetime and the still-active
+	// skew, so the exported history also reflects it.
 	for i := 0; i < 10; i++ {
 		key := fmt.Sprintf("key-%d", i)
 		doPut(rec, h, key, []byte(fmt.Sprintf("value-%d", i)))

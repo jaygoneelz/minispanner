@@ -3,6 +3,9 @@ name: verify
 on:
   push:
 
+permissions:
+  contents: write
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -68,3 +71,22 @@ jobs:
         with:
           name: verification-report
           path: report/latest.json
+
+      # Task 18's Dockerfile must make sure report/latest.json (committed
+      # here, relative to the repo root) is included in the built image, so
+      # that Task 16's `GET /dashboard/report` can read it directly off disk
+      # wherever the dashboard process runs. The upload-artifact step above
+      # only places the file in the Actions UI for manual download, which a
+      # deployed dashboard process can't reach.
+      - name: Commit report/latest.json back to the repo
+        if: github.event_name == 'push' && github.actor != 'github-actions[bot]'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add report/latest.json
+          if git diff --cached --quiet; then
+            echo "report/latest.json unchanged; nothing to commit."
+            exit 0
+          fi
+          git commit -m "chore(report): update verification report [skip ci]"
+          git push
