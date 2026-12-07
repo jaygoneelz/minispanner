@@ -35,7 +35,8 @@
         <div><span class="stat-label">P50</span><span id="stat-p50" class="stat-value">&ndash;</span></div>
         <div><span class="stat-label">P99</span><span id="stat-p99" class="stat-value">&ndash;</span></div>
         <div><span class="stat-label">Throughput</span><span id="stat-throughput" class="stat-value">&ndash;</span></div>
-        <div><span class="stat-label">Errors</span><span id="stat-errors" class="stat-value">0</span></div>
+        <div title="Requests that failed outright (non-200/503, network error, or timeout)"><span class="stat-label">Errors</span><span id="stat-errors" class="stat-value">0</span></div>
+        <div title="GetIfSafe correctly refusing a read it can't yet prove is externally consistent (HTTP 503) — by design, not a failure"><span class="stat-label">Safety refusals (503)</span><span id="stat-refusals" class="stat-value">0</span></div>
       </div>
     </div>
     <canvas id="bench-chart" width="900" height="260"></canvas>

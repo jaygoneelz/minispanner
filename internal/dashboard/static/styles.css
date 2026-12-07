@@ -108,11 +108,12 @@ button.active { background: var(--unreachable); color: #fff; }
 
 .bench-stats {
   display: flex;
+  flex-wrap: wrap;
   gap: 24px;
   margin-left: auto;
 }
-.bench-stats > div { text-align: right; }
-.stat-label { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; }
+.bench-stats > div { text-align: right; max-width: 120px; }
+.stat-label { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; white-space: nowrap; }
 .stat-value { display: block; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 canvas#bench-chart {

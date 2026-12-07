@@ -3,7 +3,7 @@
 (function () {
   "use strict";
 
-  const STATE_POLL_MS = 1000;
+  const STATE_POLL_MS = 300;
   const REPORT_POLL_MS = 3000;
   const LAG_UNREACHABLE_MS = 1200; // replication_lag_ms above this reads as "not advancing"
   const BENCH_KEY_POOL = 16;
@@ -76,12 +76,14 @@
   const statP99 = document.getElementById("stat-p99");
   const statThroughput = document.getElementById("stat-throughput");
   const statErrors = document.getElementById("stat-errors");
+  const statRefusals = document.getElementById("stat-refusals");
   const canvas = document.getElementById("bench-chart");
   const ctx = canvas.getContext("2d");
 
   let benchRunning = false;
   let benchStopFlag = false;
   let errorCount = 0;
+  let refusalCount = 0;
   let currentBucket = { start: 0, latencies: [], count: 0 };
   const history = []; // {p50, p99, throughput}
 
@@ -111,6 +113,7 @@
     statP99.textContent = p99 ? p99.toFixed(0) + "ms" : "–";
     statThroughput.textContent = throughput + " op/s";
     statErrors.textContent = String(errorCount);
+    statRefusals.textContent = String(refusalCount);
 
     currentBucket = { start: performance.now(), latencies: [], count: 0 };
     drawChart();
@@ -188,8 +191,15 @@
           if (!res.ok) throw new Error("PUT " + res.status);
         } else {
           const res = await fetch("/kv/" + key);
-          if (!res.ok && res.status !== 503) throw new Error("GET " + res.status);
-          if (res.status === 503) throw new Error("GET 503 (stale replica)");
+          if (res.status === 503) {
+            // GetIfSafe correctly refusing a read it can't yet prove is
+            // externally consistent — a by-design safety refusal, not a
+            // failure, so it's tracked separately from genuine errors.
+            refusalCount++;
+            recordLatency(performance.now() - start);
+            continue;
+          }
+          if (!res.ok) throw new Error("GET " + res.status);
         }
         recordLatency(performance.now() - start);
       } catch (err) {
@@ -205,6 +215,7 @@
     benchRunning = true;
     benchStopFlag = false;
     errorCount = 0;
+    refusalCount = 0;
     history.length = 0;
     currentBucket = { start: performance.now(), latencies: [], count: 0 };
     btnBenchmark.textContent = "Stop benchmark";
