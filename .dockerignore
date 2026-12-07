@@ -1,0 +1,24 @@
+# Keeps the Docker build context small and avoids leaking local-only state
+# into the build. None of this is needed by the Dockerfile's builder stage,
+# which only needs go.mod and the Go source tree (and report/latest.json,
+# explicitly COPYed by path in the runtime stage).
+
+.git
+tools/
+docs/
+.superpowers/
+
+# Clojure/Elle verification tooling build caches.
+verification/elle/classes/
+verification/elle/.cpcache/
+
+# Chaos-test output and per-node Raft persistence files that land in the
+# working directory when running tests locally (gitignored; see
+# .gitignore for the exact list).
+internal/chaos/history.json
+internal/chaos/history_meta.json
+minispanner-raft-*.json
+
+# Compiled local binaries / test binaries.
+minispanner
+*.test
