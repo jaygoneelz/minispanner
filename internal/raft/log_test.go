@@ -72,10 +72,7 @@ func TestPropose_ReplicatesToMajorityThenCommits(t *testing.T) {
 		t.Fatalf("expected A to become leader, got role %v", a.Role())
 	}
 
-	// a.startElection() (above) itself already proposed and committed one
-	// entry before this call: becomeLeaderLocked's caller also calls
-	// proposeNoOpAsLeader (see Review Focus finding I2(b)), so this
-	// Propose's entry lands at index 2, not index 1.
+	// Index 1 is the no-op every new leader appends, so this lands at 2.
 	index, term, isLeader := a.Propose([]byte("set x=1"))
 	if !isLeader {
 		t.Fatalf("expected Propose to report leader")
@@ -138,11 +135,9 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 		committed = append(committed, e)
 	})
 
-	// A becomes leader of term 1. This itself proposes and replicates one
-	// entry (the election no-op — see Review Focus finding I2(b)) to both B
-	// and C before C is partitioned below, so it lands at index 1 on all
-	// three nodes; "set x=1" (proposed after the partition) lands at index
-	// 2, reaching only B.
+	// A becomes leader of term 1 and replicates its no-op to B and C at
+	// index 1; "set x=1", proposed after C is partitioned, lands at index 2
+	// on B only.
 	a.startElection()
 	if a.Role() != Leader {
 		t.Fatalf("expected A to become leader, got role %v", a.Role())

@@ -22,18 +22,8 @@ type persistedState struct {
 }
 
 // persistFilePath returns where a node's persisted state lives: dataDir
-// joined with its per-id filename, or just the bare filename (resolved
-// against the process's current working directory) if dataDir is empty.
-//
-// This used to always be CWD-relative with no way to override it — Review
-// Focus finding C3: the Dockerfile runs the binary as a non-root user
-// in a root-owned WORKDIR, so the first persist attempt's write to a
-// CWD-relative path panicked with permission denied. dataDir lets the
-// deployed binary be pointed at a directory the Dockerfile has chowned to
-// that user ahead of time (see RaftNode.dataDir, LoadRaftNode, and
-// cmd/minispanner/main.go's -data-dir flag), while the empty default keeps
-// every existing test and local/dev invocation's CWD-relative behavior
-// unchanged.
+// joined with its per-id filename, or just the bare filename (relative to
+// the working directory) if dataDir is empty.
 func persistFilePath(dataDir, id string) string {
 	name := fmt.Sprintf("minispanner-raft-%s.json", id)
 	if dataDir == "" {
@@ -49,13 +39,11 @@ func (n *RaftNode) Persist() error {
 	return n.persistLocked()
 }
 
-// persistLocked does the actual write. The caller must hold n.mu, and must
-// call it (and handle a returned error, e.g. by treating it as fatal)
-// before letting any change it just made to currentTerm, votedFor, or the
-// log be observed outside this node -- in particular before returning an
-// RPC reply, and before a leader lets a Propose's entry go out over the
-// transport. A write that happened but was never persisted, followed by a
-// crash, is exactly the scenario persistence exists to prevent.
+// persistLocked writes the whole state file. The caller must hold n.mu and
+// call it after changing currentTerm, votedFor, or the log, before that
+// change is observable outside this node (an RPC reply, or a Propose's entry
+// going out). Callers skip it when nothing durable changed: it rewrites the
+// entire log, so calling it on every heartbeat is costly.
 func (n *RaftNode) persistLocked() error {
 	state := persistedState{
 		CurrentTerm: n.currentTerm,

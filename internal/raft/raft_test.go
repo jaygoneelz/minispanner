@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// fakeTransport routes RequestVote RPCs directly to in-memory nodes, acting
-// as a stand-in for the real transport implemented in a later task.
+// fakeTransport routes RPCs directly to in-memory nodes, with per-node
+// blocking for tests that need it.
 type fakeTransport struct {
 	mu      sync.Mutex
 	nodes   map[string]*RaftNode

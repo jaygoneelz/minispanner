@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,29 +45,18 @@ const (
 	heartbeatInterval = 50 * time.Millisecond
 )
 
-// noOpCommand is the payload proposed once, immediately, whenever a node
-// becomes leader (see becomeLeaderLocked's callers and proposeNoOpAsLeader).
-// Per the standard Raft §8 concern, a freshly elected leader cannot safely
-// expose (advance its commit index past) entries its *predecessor* already
-// committed in an earlier term until it has committed something of its own
-// current term — committing an earlier-term entry directly, without a
-// later current-term entry also committed, can be undone by a conflicting
-// leader in a scenario the Raft paper walks through in detail. Proposing
-// this no-op the moment a node becomes leader, rather than waiting for the
-// next real write, is what lets prior-term entries become visible promptly
-// instead of sitting uncommitted-from-this-term's-perspective until some
-// client happens to write again.
+// noOpCommand is appended as the first entry of every leadership term (see
+// becomeLeaderLocked). A leader may only commit entries from its own term
+// (Raft §5.4.2), so earlier-term entries it inherited become committed, and
+// get applied, only once this no-op commits. LeaderReady reports when that
+// has happened.
 //
-// This is deliberately just an opaque byte string raft itself assigns no
-// further meaning to: onCommit callbacks (e.g. internal/txn.Coordinator's)
-// decode every committed entry's Command as their own envelope format and
-// silently drop whatever fails to decode as one of their known kinds, which
-// this value is built to do reliably (it is not valid gob for any of
-// those shapes).
+// It is an opaque byte string that OnCommit callbacks fail to decode as any
+// of their own command kinds, so they skip it.
 var noOpCommand = []byte("minispanner:raft-noop")
 
-// Transport is how a RaftNode sends RPCs to peers. The real (in-process,
-// chaos-capable) implementation lives in a later task; tests use a fake.
+// Transport is how a RaftNode sends RPCs to peers. InProcessTransport is the
+// real implementation; tests also use a fake.
 type Transport interface {
 	Send(to string, rpc any) (any, error)
 }
@@ -117,6 +107,15 @@ type RaftNode struct {
 	commitIndex uint64
 	lastApplied uint64
 	onCommit    func(LogEntry)
+
+	// appliedIndex is the highest index whose OnCommit callback has returned.
+	// lastApplied runs ahead of it while applyUpTo is delivering a batch.
+	appliedIndex atomic.Uint64
+
+	// noOpIndex/noOpTerm locate the no-op appended when this node last
+	// became leader.
+	noOpIndex uint64
+	noOpTerm  uint64
 
 	// applyMu serializes applyUpTo end-to-end (bookkeeping *and* the
 	// OnCommit callback invocations), so that commit-advancing events
@@ -296,15 +295,10 @@ func (n *RaftNode) startElection() {
 
 	if votes >= majority {
 		n.mu.Lock()
-		becameLeader := false
 		if n.role == Candidate && n.currentTerm == term {
 			n.becomeLeaderLocked()
-			becameLeader = true
 		}
 		n.mu.Unlock()
-		if becameLeader {
-			n.proposeNoOpAsLeader()
-		}
 		return
 	}
 
@@ -335,9 +329,7 @@ func (n *RaftNode) startElection() {
 			defer n.mu.Unlock()
 
 			if reply.Term > n.currentTerm {
-				n.currentTerm = reply.Term
-				n.role = Follower
-				n.votedFor = ""
+				n.stepDownLocked(reply.Term)
 				return
 			}
 			if n.role != Candidate || n.currentTerm != term {
@@ -355,32 +347,53 @@ func (n *RaftNode) startElection() {
 	wg.Wait()
 
 	if becameLeaderInLoop {
-		n.proposeNoOpAsLeader()
+		n.broadcastToPeers(peers, term)
 	}
 }
 
-// becomeLeaderLocked transitions the node to Leader and resets per-peer
-// replication state. The caller must hold n.mu.
+// becomeLeaderLocked transitions the node to Leader, resets per-peer
+// replication state, and appends (and persists) this term's no-op as the
+// term's first entry, so no client command can land ahead of it. The caller
+// must hold n.mu and broadcast to peers after releasing it.
 func (n *RaftNode) becomeLeaderLocked() {
 	n.role = Leader
+	n.noOpIndex = n.log.lastIndex() + 1
+	n.noOpTerm = n.currentTerm
+	n.log.append(LogEntry{Term: n.currentTerm, Index: n.noOpIndex, Command: noOpCommand})
+	if err := n.persistLocked(); err != nil {
+		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+	}
 	n.nextIndex = make(map[string]uint64, len(n.peers))
 	n.matchIndex = make(map[string]uint64, len(n.peers))
-	next := n.log.lastIndex() + 1
 	for _, p := range n.peers {
-		n.nextIndex[p] = next
+		n.nextIndex[p] = n.noOpIndex
 		n.matchIndex[p] = 0
 	}
 }
 
-// proposeNoOpAsLeader proposes noOpCommand through the normal Propose path.
-// It must be called without n.mu held (Propose takes it itself), which is
-// why both of becomeLeaderLocked's callers release n.mu before calling this.
-// A failure (this node loses leadership again before Propose runs) is
-// silently ignored: there is no caller waiting on this specific proposal,
-// and the next election (or this node regaining leadership later) will
-// simply try again.
-func (n *RaftNode) proposeNoOpAsLeader() {
-	n.Propose(noOpCommand)
+// stepDownLocked adopts a higher term seen in an RPC reply and persists it.
+// The caller must hold n.mu.
+func (n *RaftNode) stepDownLocked(term uint64) {
+	n.currentTerm = term
+	n.role = Follower
+	n.votedFor = ""
+	if err := n.persistLocked(); err != nil {
+		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+	}
+}
+
+// LeaderReady reports whether this node is leader and has applied every
+// entry through its current term's no-op, i.e. its state machine reflects
+// everything any earlier leader committed. index and term identify that
+// no-op; they are meaningful only when isLeader is true. It takes only n.mu,
+// never applyMu.
+func (n *RaftNode) LeaderReady() (index, term uint64, isLeader, ready bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.role != Leader || n.noOpTerm != n.currentTerm {
+		return 0, 0, false, false
+	}
+	return n.noOpIndex, n.noOpTerm, true, n.appliedIndex.Load() >= n.noOpIndex
 }
 
 // HandleRequestVote handles an incoming RequestVote RPC.
@@ -392,10 +405,12 @@ func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 		return RequestVoteReply{Term: n.currentTerm, VoteGranted: false}
 	}
 
+	changed := false
 	if args.Term > n.currentTerm {
 		n.currentTerm = args.Term
 		n.votedFor = ""
 		n.role = Follower
+		changed = true
 	}
 
 	reply := RequestVoteReply{Term: n.currentTerm}
@@ -406,17 +421,20 @@ func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 		(args.LastLogTerm == lastLogTerm && args.LastLogIndex >= lastLogIndex)
 
 	if (n.votedFor == "" || n.votedFor == args.CandidateID) && logUpToDate {
+		if n.votedFor != args.CandidateID {
+			changed = true
+		}
 		n.votedFor = args.CandidateID
 		reply.VoteGranted = true
 		n.signalReset()
 	}
 
-	// Term and vote must be durable before the candidate can see this
-	// reply and count it toward a majority: otherwise a crash and restart
-	// could let this node grant a second, conflicting vote in a term it
-	// already voted in.
-	if err := n.persistLocked(); err != nil {
-		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+	// Term and vote must be durable before the candidate can count this
+	// reply, or a restart could grant a second vote in the same term.
+	if changed {
+		if err := n.persistLocked(); err != nil {
+			panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+		}
 	}
 
 	return reply
@@ -431,8 +449,20 @@ func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 // caller (or a later round of replication) learns that by observing the
 // OnCommit callback fire for this index, or by checking commit state.
 func (n *RaftNode) Propose(command []byte) (index uint64, term uint64, isLeader bool) {
+	return n.propose(command, 0)
+}
+
+// ProposeInTerm is Propose, but refuses (isLeader=false) unless this node is
+// leader of exactly wantTerm. A caller that decided what to propose based on
+// state it read while leader of wantTerm uses this so the entry cannot land
+// in a later term whose leadership it never checked.
+func (n *RaftNode) ProposeInTerm(command []byte, wantTerm uint64) (index uint64, term uint64, isLeader bool) {
+	return n.propose(command, wantTerm)
+}
+
+func (n *RaftNode) propose(command []byte, wantTerm uint64) (index uint64, term uint64, isLeader bool) {
 	n.mu.Lock()
-	if n.role != Leader {
+	if n.role != Leader || (wantTerm != 0 && n.currentTerm != wantTerm) {
 		n.mu.Unlock()
 		return 0, 0, false
 	}
@@ -494,9 +524,7 @@ func (n *RaftNode) replicateToPeer(peer string, term uint64) {
 
 		n.mu.Lock()
 		if reply.Term > n.currentTerm {
-			n.currentTerm = reply.Term
-			n.role = Follower
-			n.votedFor = ""
+			n.stepDownLocked(reply.Term)
 			n.mu.Unlock()
 			return
 		}
@@ -629,11 +657,11 @@ func (n *RaftNode) applyUpTo(upTo uint64) {
 	onCommit := n.onCommit
 	n.mu.Unlock()
 
-	if onCommit == nil {
-		return
-	}
 	for _, e := range entries {
-		onCommit(e)
+		if onCommit != nil {
+			onCommit(e)
+		}
+		n.appliedIndex.Store(e.Index)
 	}
 }
 
@@ -650,19 +678,21 @@ func (n *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRepl
 		return reply
 	}
 
+	changed := false
 	if args.Term > n.currentTerm {
 		n.currentTerm = args.Term
 		n.votedFor = ""
+		changed = true
 	}
 	n.role = Follower
 	n.signalReset()
 
 	if !n.log.matches(args.PrevLogIndex, args.PrevLogTerm) {
-		// The term may have changed above even though the append itself
-		// is rejected, so persist before replying either way.
-		if err := n.persistLocked(); err != nil {
-			n.mu.Unlock()
-			panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+		if changed {
+			if err := n.persistLocked(); err != nil {
+				n.mu.Unlock()
+				panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+			}
 		}
 		reply := AppendEntriesReply{Term: n.currentTerm, Success: false}
 		n.mu.Unlock()
@@ -679,15 +709,17 @@ func (n *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRepl
 			n.log.truncateFrom(idx)
 		}
 		n.log.append(e)
+		changed = true
 	}
 
-	// The leader will see Success=true and may count this toward a
-	// majority (and tell a client its Propose succeeded), so the term and
-	// log entries just accepted must be durable before that reply goes
-	// out.
-	if err := n.persistLocked(); err != nil {
-		n.mu.Unlock()
-		panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+	// The leader may count Success=true toward a majority, so any term or
+	// log change must be durable before replying. Heartbeats and
+	// re-deliveries change nothing and skip the write.
+	if changed {
+		if err := n.persistLocked(); err != nil {
+			n.mu.Unlock()
+			panic(fmt.Sprintf("raft: failed to persist state: %v", err))
+		}
 	}
 
 	lastNewIndex := args.PrevLogIndex + uint64(len(args.Entries))

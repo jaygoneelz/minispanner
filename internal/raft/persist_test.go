@@ -79,10 +79,8 @@ func TestRestart_PreservesTermVoteAndLog(t *testing.T) {
 	}
 }
 
-// TestPersist_UsesDataDirNotCWD is the regression test for Review Focus
-// finding C3: Persist must write to (and LoadRaftNode must read from) the
-// directory passed in, not the process's current working directory,
-// regardless of what that happens to be set to. It deliberately does NOT
+// Persist must write to (and LoadRaftNode read from) dataDir, not the
+// working directory. This test deliberately does NOT
 // chdir (unlike withTempPersistDir), proving the file lands under dataDir
 // even while cwd is left wherever the test binary's cwd already was.
 func TestPersist_UsesDataDirNotCWD(t *testing.T) {
@@ -115,8 +113,7 @@ func TestPersist_UsesDataDirNotCWD(t *testing.T) {
 	}
 }
 
-// TestPersist_CreatesMissingDataDir covers the other half of C3's fix: a
-// data directory that doesn't exist yet (the first-ever startup against a
+// A data directory that doesn't exist yet (the first-ever startup against a
 // freshly mounted volume, say) must be created rather than making Persist
 // fail or panic.
 func TestPersist_CreatesMissingDataDir(t *testing.T) {
@@ -150,8 +147,7 @@ func TestLoadRaftNode_NoPersistedFile_StartsFresh(t *testing.T) {
 	}
 }
 
-// TestHandleRequestVote_PersistsBeforeReplying is the core safety test this
-// task exists for: a node that grants a vote and then crashes before doing
+// A node that grants a vote and then crashes before doing
 // anything else must not grant a second, conflicting vote in the same term
 // after restarting.
 func TestHandleRequestVote_PersistsBeforeReplying(t *testing.T) {
@@ -211,5 +207,48 @@ func TestHandleAppendEntries_PersistsLogBeforeReplying(t *testing.T) {
 	}
 	if restarted.CurrentTerm() != 1 {
 		t.Fatalf("expected persisted term=1, got %d", restarted.CurrentTerm())
+	}
+}
+
+// Heartbeats (no entries, same term) and re-deliveries of entries already in
+// the log change nothing durable, so they must not rewrite the state file.
+// Otherwise every 50ms heartbeat rewrites the whole log on every follower.
+func TestPersist_HeartbeatOnlyAppendEntriesDoesNotRewriteState(t *testing.T) {
+	dir := t.TempDir()
+	transport := newFakeTransport()
+	n, err := LoadRaftNode("A", nil, transport, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.register(n)
+
+	entries := []LogEntry{{Term: 1, Index: 1, Command: []byte("a")}}
+	if r := n.HandleAppendEntries(AppendEntriesArgs{Term: 1, LeaderID: "L", Entries: entries}); !r.Success {
+		t.Fatalf("append failed: %+v", r)
+	}
+	path := persistFilePath(dir, "A")
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("expected a persisted state file after accepting an entry: %v", err)
+	}
+
+	heartbeats := []AppendEntriesArgs{
+		{Term: 1, LeaderID: "L", PrevLogIndex: 1, PrevLogTerm: 1, LeaderCommit: 1},
+		{Term: 1, LeaderID: "L", PrevLogIndex: 0, PrevLogTerm: 0, Entries: entries, LeaderCommit: 1},
+		{Term: 1, LeaderID: "L", PrevLogIndex: 5, PrevLogTerm: 1},
+	}
+	for _, hb := range heartbeats {
+		n.HandleAppendEntries(hb)
+		if _, err := os.Stat(path); err == nil {
+			t.Fatalf("AppendEntries with no durable change rewrote the state file: %+v", hb)
+		}
+	}
+	n.HandleRequestVote(RequestVoteArgs{Term: 1, CandidateID: "Z", LastLogIndex: 0, LastLogTerm: 0})
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("a rejected same-term RequestVote rewrote the state file")
+	}
+
+	n.HandleAppendEntries(AppendEntriesArgs{Term: 2, LeaderID: "L", PrevLogIndex: 1, PrevLogTerm: 1})
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("a term change from a heartbeat must still be persisted")
 	}
 }
