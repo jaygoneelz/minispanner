@@ -13,3 +13,4 @@ verification/elle/.cpcache/
 # the scratch files CI writes next to it are ignored.
 /report/elle_report.json
 /report/tlc.log
+/tools/
