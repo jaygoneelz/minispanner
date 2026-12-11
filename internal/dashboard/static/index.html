@@ -2,51 +2,74 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MiniSpanner Dashboard</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <header>
-  <h1>MiniSpanner</h1>
-  <span id="poll-indicator" class="poll-indicator">polling /dashboard/state&hellip;</span>
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">&#9671;</span>
+    <h1>MiniSpanner</h1>
+  </div>
+  <div class="live-status">
+    <span id="live-dot" class="live-dot"></span>
+    <span id="poll-indicator" class="poll-indicator">connecting&hellip;</span>
+  </div>
 </header>
 
 <main>
   <section id="topology-section" class="panel">
-    <h2>Cluster Topology</h2>
+    <div class="panel-head">
+      <h2>Cluster Topology</h2>
+      <p class="panel-sub">Three simulated Raft nodes, one leader elected by majority vote.</p>
+    </div>
     <div id="topology" class="topology"></div>
   </section>
 
   <section id="chaos-section" class="panel">
-    <h2>Chaos Injection</h2>
+    <div class="panel-head">
+      <h2>Chaos Injection</h2>
+      <p class="panel-sub">Partition the leader or widen a clock's uncertainty, live, and watch the cluster recover.</p>
+    </div>
     <div class="chaos-controls">
-      <button id="btn-partition">Inject partition</button>
-      <button id="btn-skew">Inject clock skew</button>
+      <button id="btn-partition" class="btn btn-chaos">Inject partition</button>
+      <button id="btn-skew" class="btn btn-chaos">Inject clock skew</button>
       <span id="chaos-status" class="chaos-status"></span>
     </div>
   </section>
 
   <section id="benchmark-section" class="panel">
-    <h2>Benchmark</h2>
+    <div class="panel-head">
+      <h2>Benchmark</h2>
+      <p class="panel-sub">Concurrent reads and writes against the live leader, measured from this browser.</p>
+    </div>
     <div class="bench-controls">
-      <button id="btn-benchmark">Run benchmark</button>
-      <label>Concurrency <input id="bench-concurrency" type="number" min="1" max="64" value="8"></label>
+      <button id="btn-benchmark" class="btn btn-primary">Run benchmark</button>
+      <label class="concurrency-label">Concurrency <input id="bench-concurrency" type="number" min="1" max="64" value="8"></label>
       <div class="bench-stats">
         <div><span class="stat-label">P50</span><span id="stat-p50" class="stat-value">&ndash;</span></div>
         <div><span class="stat-label">P99</span><span id="stat-p99" class="stat-value">&ndash;</span></div>
         <div><span class="stat-label">Throughput</span><span id="stat-throughput" class="stat-value">&ndash;</span></div>
         <div title="Requests that failed outright (non-200/503, network error, or timeout)"><span class="stat-label">Errors</span><span id="stat-errors" class="stat-value">0</span></div>
-        <div title="GetIfSafe correctly refusing a read it can't yet prove is externally consistent (HTTP 503) — by design, not a failure"><span class="stat-label">Safety refusals (503)</span><span id="stat-refusals" class="stat-value">0</span></div>
+        <div title="GetIfSafe correctly refusing a read it can't yet prove is externally consistent (HTTP 503) — by design, not a failure" class="stat-safe"><span class="stat-label">Safety refusals (503)</span><span id="stat-refusals" class="stat-value">0</span></div>
       </div>
     </div>
     <canvas id="bench-chart" width="900" height="260"></canvas>
   </section>
 
   <section id="verification-section" class="panel">
-    <h2>Verification Report</h2>
+    <div class="panel-head">
+      <h2>Verification Report</h2>
+      <p class="panel-sub">From CI: a TLA+ model-check of Raft's safety properties and a Jepsen Elle check of a live fault-injected run.</p>
+    </div>
     <div id="verification" class="verification">loading&hellip;</div>
   </section>
 </main>
+
+<footer>
+  <span>MiniSpanner &mdash; Raft + simulated TrueTime + MVCC, built from scratch in Go.</span>
+</footer>
 
 <script src="app.js"></script>
 </body>

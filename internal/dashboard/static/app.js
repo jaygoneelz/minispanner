@@ -14,6 +14,7 @@
 
   const topologyEl = document.getElementById("topology");
   const pollIndicator = document.getElementById("poll-indicator");
+  const liveDot = document.getElementById("live-dot");
   let lastState = {};
 
   function roleClass(role) {
@@ -28,16 +29,16 @@
     const ids = Object.keys(state).sort();
     for (const id of ids) {
       const n = state[id];
+      const stale = n.replication_lag_ms > LAG_UNREACHABLE_MS;
       const box = document.createElement("div");
       box.className = "node-box " + roleClass(n.role);
-      if (n.replication_lag_ms > LAG_UNREACHABLE_MS) {
-        box.classList.add("unreachable");
-      }
+      if (stale) box.classList.add("unreachable");
       box.dataset.nodeId = id;
       box.dataset.role = n.role;
+      const roleLabel = stale && n.role === "Leader" ? "Leader (stale, isolated)" : n.role;
       box.innerHTML =
         '<div class="node-id">' + id + "</div>" +
-        '<div class="node-role">' + n.role + "</div>" +
+        '<div class="node-role">' + roleLabel + "</div>" +
         '<div class="node-term">term ' + n.term + "</div>" +
         '<div class="node-lag">lag ' + Math.max(0, n.replication_lag_ms) + "ms</div>";
       topologyEl.appendChild(box);
@@ -58,11 +59,13 @@
       const state = await res.json();
       lastState = state;
       renderTopology(state);
-      pollIndicator.textContent = "polling /dashboard/state";
+      pollIndicator.textContent = "live";
       pollIndicator.classList.remove("stale");
+      liveDot.classList.remove("stale");
     } catch (err) {
-      pollIndicator.textContent = "state poll failed: " + err.message;
+      pollIndicator.textContent = "disconnected: " + err.message;
       pollIndicator.classList.add("stale");
+      liveDot.classList.add("stale");
     } finally {
       setTimeout(pollState, STATE_POLL_MS);
     }
@@ -132,21 +135,32 @@
 
     const maxLatency = Math.max(10, ...history.map((b) => b.p99));
     const maxThroughput = Math.max(1, ...history.map((b) => b.throughput));
-    const padL = 48, padR = 48, padT = 10, padB = 20;
+    const padL = 54, padR = 54, padT = 10, padB = 22;
     const plotW = w - padL - padR, plotH = h - padT - padB;
     const n = history.length;
     const stepX = n > 1 ? plotW / (n - 1) : 0;
 
-    // gridlines
-    ctx.strokeStyle = "#30363d";
+    // gridlines, each labeled on both axes so a reader can place a value
+    // without eyeballing between the min and max labels alone
+    ctx.strokeStyle = "#22262e";
     ctx.lineWidth = 1;
+    ctx.font = "10.5px " + getComputedStyle(canvas).fontFamily;
     for (let i = 0; i <= 4; i++) {
       const y = padT + (plotH * i) / 4;
       ctx.beginPath();
       ctx.moveTo(padL, y);
       ctx.lineTo(w - padR, y);
       ctx.stroke();
+
+      const latencyAtY = Math.round(maxLatency * (1 - i / 4));
+      const throughputAtY = Math.round(maxThroughput * (1 - i / 4));
+      ctx.fillStyle = "#565c66";
+      ctx.textAlign = "right";
+      ctx.fillText(latencyAtY + "ms", padL - 8, y + 3);
+      ctx.textAlign = "left";
+      ctx.fillText(String(throughputAtY), w - padR + 8, y + 3);
     }
+    ctx.textAlign = "left";
 
     function plot(key, max, color) {
       ctx.strokeStyle = color;
@@ -161,19 +175,16 @@
       ctx.stroke();
     }
 
-    plot("p50", maxLatency, "#58a6ff");
-    plot("p99", maxLatency, "#f85149");
-    plot("throughput", maxThroughput, "#3fb950");
+    plot("p50", maxLatency, "#4fb4e8");
+    plot("p99", maxLatency, "#ef5d6f");
+    plot("throughput", maxThroughput, "#3ddc97");
 
-    ctx.fillStyle = "#8b949e";
-    ctx.font = "11px sans-serif";
-    ctx.fillText(maxLatency.toFixed(0) + "ms", 4, padT + 10);
-    ctx.fillText("0ms", 4, padT + plotH);
-    ctx.fillText(maxThroughput + " op/s", w - padR + 4, padT + 10);
-    ctx.fillText("legend: ", padL, h - 4);
-    ctx.fillStyle = "#58a6ff"; ctx.fillText("P50", padL + 50, h - 4);
-    ctx.fillStyle = "#f85149"; ctx.fillText("P99", padL + 90, h - 4);
-    ctx.fillStyle = "#3fb950"; ctx.fillText("throughput", padL + 130, h - 4);
+    ctx.font = "11px " + getComputedStyle(canvas).fontFamily;
+    ctx.fillStyle = "#80868f";
+    ctx.fillText("ms (left)", padL, h - 4);
+    ctx.fillStyle = "#4fb4e8"; ctx.fillText("P50", padL + 62, h - 4);
+    ctx.fillStyle = "#ef5d6f"; ctx.fillText("P99", padL + 100, h - 4);
+    ctx.fillStyle = "#3ddc97"; ctx.fillText("throughput op/s (right)", padL + 138, h - 4);
   }
 
   async function benchWorker() {
@@ -333,8 +344,9 @@
       const report = await res.json();
       const tlc = (report.tlcResult || "").toLowerCase();
       const violations = report.elleViolations || [];
+      const shortCommit = (report.commit || "").slice(0, 10);
       verificationEl.innerHTML =
-        field("commit", report.commit) +
+        field("commit", '<span title="' + report.commit + '">' + shortCommit + "</span>") +
         field("op count", report.opCount) +
         field("partitions injected", report.partitionsInjected) +
         field("TLC result", report.tlcResult, tlc === "pass" ? "pass" : "fail") +

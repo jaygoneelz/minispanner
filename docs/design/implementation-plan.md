@@ -1,14 +1,12 @@
 # MiniSpanner Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Build a small, correctness-verified distributed key-value store implementing Google Spanner's core ideas (Raft consensus, simulated TrueTime, MVCC, externally consistent transactions), with independent formal and empirical verification (TLA+/TLC and Jepsen's Elle) and a live demo dashboard.
 
 **Architecture:** A 3-node Raft cluster runs as goroutines in a single Go binary, communicating over an in-process transport that the chaos harness can partition or delay deterministically. Each node layers a TrueTime clock and an MVCC store on top of its Raft log. A CI pipeline runs chaos scenarios, records operation histories, and checks them with TLC (design-level) and Elle (implementation-level); the dashboard displays the latest CI-generated report alongside a live, separately-triggered interactive demo.
 
 **Tech Stack:** Go (core system), TLA+ / TLC (formal spec), Clojure + Jepsen's Elle library (empirical consistency checking), plain HTML/JS dashboard, GitHub Actions (CI), Fly.io (deployment).
 
-**Spec:** `docs/superpowers/specs/2026-12-06-minispanner-design.md`
+**Spec:** `docs/design/design-spec.md`
 
 ## Global Constraints
 

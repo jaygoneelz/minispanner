@@ -6,6 +6,8 @@ multi-key transactions, a chaos-injection harness, and two independent
 correctness-verification paths (TLA+/TLC and Jepsen's Elle) — all served
 from one Go binary with a live operator dashboard.
 
+![Live dashboard: a 3-node cluster takes a benchmark load, has its leader partitioned away mid-run, and recovers through a new election without the client ever seeing an inconsistent read.](docs/media/dashboard-demo.gif)
+
 ## Architecture
 
 ```
@@ -38,32 +40,34 @@ from one Go binary with a live operator dashboard.
 **Write path:** client -> gateway -> Raft leader's Coordinator assigns a
 commit timestamp (`TT.Now()`'s latest bound, raised if needed to stay
 strictly after every timestamp already applied, including ones assigned by
-earlier leaders) ->
-propose and replicate to majority -> commit-wait until `earliest >
-commit_ts` -> ack client. The commit timestamp is assigned *before*
-replication, not after: assigning it is what fixes the order writes are
-proposed and applied in, and the replicate step and commit-wait's
-uncertainty-clearing can (and do) happen concurrently with other writes'
-own timestamp assignment, not serially after it.
+earlier leaders) -> propose and replicate to majority -> commit-wait until
+`earliest > commit_ts` -> ack client.
+
+The commit timestamp is assigned before replication, not after. That's
+what fixes the order writes are proposed and applied in. Replication and
+commit-wait's uncertainty-clearing then happen concurrently with other
+writes assigning their own timestamps, not one write at a time.
 
 **Leader readiness:** every new leader appends a no-op as the first entry
 of its term. Until that no-op has been applied locally, the leader's store
-may still be missing writes its predecessor committed, so every path that
+may still be missing writes its predecessor committed. So every path that
 would otherwise trust this leader's state waits on that same barrier
 (`AwaitReadyForRead`/`awaitReadyLocked`) and returns `503` ("leader not yet
-ready") rather than serve stale state: `PUT`, `POST /txn`'s `Execute`, the
-closed-timestamp-advance loop, and — to close the one gap those left open —
-the default-as_of `GET` path, i.e. a `GET` with no `as_of` query param.
-Without this, a newly elected leader's `SafeTime()` could look current
-while still a few milliseconds into applying entries an earlier leader
-committed, letting such a `GET` return stale data instead of waiting or
-refusing. An explicit `as_of` is never gated this way — it only ever reads
-what `GetIfSafe` already proves safe against `SafeTime()`, so the barrier
-has nothing to add there, and gating it would only add unneeded latency.
-The wait itself does not compete with writes for the Coordinator's write-
-serialization lock (`execMu`): reads and writes never queue behind each
-other, only behind this leader catching up. In practice this window is a
-few milliseconds after an election; callers wait up to 2s before getting
+ready") instead of serving stale state: `PUT`, `POST /txn`'s `Execute`, the
+closed-timestamp-advance loop, and the default-as_of `GET` path (a `GET`
+with no `as_of` query param). That last one closes a gap the others left
+open: without it, a newly elected leader's `SafeTime()` could look current
+while it was still a few milliseconds into applying entries an earlier
+leader committed, and such a `GET` would return stale data instead of
+waiting or refusing.
+
+An explicit `as_of` is never gated this way. It only reads what
+`GetIfSafe` already proves safe against `SafeTime()`, so the barrier has
+nothing to add there, and gating it would only cost latency for no reason.
+The wait also doesn't compete with writes for the Coordinator's
+write-serialization lock (`execMu`) — reads and writes never queue behind
+each other, only behind this leader catching up. In practice the window is
+a few milliseconds after an election; callers wait up to 2s before getting
 the error.
 
 **Read path:** client specifies a past timestamp, or omits one entirely to
@@ -103,10 +107,10 @@ portfolio scope.
 ## Correctness verification
 
 MiniSpanner is checked by two independent, complementary tools rather than
-one bespoke, self-graded checker — building a general linearizability
-checker from scratch was explicitly rejected as both an NP-hard scope risk
-and a weaker credibility claim than being checked by tools the industry
-already trusts:
+one bespoke, self-graded checker. Building a general linearizability
+checker from scratch was rejected early: it's an NP-hard scope risk, and
+being checked by tools the industry already trusts is a stronger claim
+than grading your own homework.
 
 1. **TLA+ + TLC** (`verification/minispanner.tla`, `verification/minispanner.cfg`):
    a formal model of **Raft's own core safety properties** (no two leaders
@@ -117,11 +121,11 @@ already trusts:
    Raft; that layer's correctness is instead exercised by Elle, below, and
    by this package's own Go tests. It also replicates a follower's whole
    log in one atomic step rather than modeling the real, incremental
-   AppendEntries RPC (see the `AppendEntries` action's own comment in the
-   `.tla` file for why this is a smaller, simplified state space, not a
-   conservative superset of the real protocol's): a useful, exhaustively-
-   checked model of the protocol's design, not a proof covering every
-   interleaving the real implementation can reach.
+   AppendEntries RPC — see the `AppendEntries` action's own comment in the
+   `.tla` file for why that's a smaller, simplified state space rather than
+   a conservative superset of the real protocol. So treat it as a useful,
+   exhaustively-checked model of the protocol's design, not a proof
+   covering every interleaving the real implementation can reach.
 2. **Jepsen's Elle** (`verification/elle/check.clj`), run in CI against real
    operation histories recorded by the chaos harness during live test runs
    — including runs with injected partitions and clock skew — checking
@@ -262,6 +266,8 @@ been stood up yet.
 - `verification/` — the TLA+ spec and the Elle consistency checker.
 - `report/latest.json` — the latest CI verification report, read live by
   the dashboard.
+- `docs/design/` — the original design spec and implementation plan this
+  project was built from.
 
 ## Known limitations
 
