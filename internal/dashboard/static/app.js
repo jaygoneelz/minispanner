@@ -199,6 +199,16 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ value: randomBase64(16) }),
           });
+          if (res.status === 503) {
+            // The leader-readiness barrier refusing a write it can't yet
+            // guarantee is committed under the current term (same barrier
+            // that gates GetIfSafe reads below). This is a by-design safety
+            // refusal, not a failure, so it's tracked separately from
+            // genuine errors.
+            refusalCount++;
+            recordLatency(performance.now() - start);
+            continue;
+          }
           if (!res.ok) throw new Error("PUT " + res.status);
         } else {
           const res = await fetch("/kv/" + key);
