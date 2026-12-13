@@ -135,7 +135,7 @@ ClientRequest(n) ==
 \* This is a simplifying abstraction, not a safe (conservative) over-
 \* approximation: it is a reduced model of the real protocol, not a superset
 \* of it. The real, incremental AppendEntries RPC can produce states this
-\* step never reaches at all — a follower whose log already shares a longer
+\* step never reaches at all: a follower whose log already shares a longer
 \* matching suffix with the leader's before this RPC, a stale or reordered
 \* RPC arriving after a later one, or m crashing and restarting mid-
 \* replication with some of n's entries already durable and others not. A
@@ -144,8 +144,8 @@ ClientRequest(n) ==
 \* protocol's, not larger. That means a safety property TLC confirms on this
 \* model is real, useful evidence about the protocol's core commit/election
 \* logic, but it is not by itself a proof that the full, real incremental
-\* protocol — with its much larger space of partial-replication, reordering,
-\* and crash/restart interleavings — can never violate that property; those
+\* protocol (with its much larger space of partial-replication, reordering,
+\* and crash/restart interleavings) can never violate that property; those
 \* paths are exactly where a real implementation bug (as opposed to a
 \* protocol-design bug) is most likely to live, and this model does not
 \* exercise them. m must first be caught up to n's term (otherwise

@@ -204,8 +204,8 @@
           const res = await fetch("/kv/" + key);
           if (res.status === 503) {
             // GetIfSafe correctly refusing a read it can't yet prove is
-            // externally consistent — a by-design safety refusal, not a
-            // failure, so it's tracked separately from genuine errors.
+            // externally consistent. This is a by-design safety refusal, not
+            // a failure, so it's tracked separately from genuine errors.
             refusalCount++;
             recordLatency(performance.now() - start);
             continue;
