@@ -6,6 +6,9 @@ multi-key transactions, a chaos-injection harness, and two independent
 correctness-verification paths (TLA+/TLC and Jepsen's Elle) — all served
 from one Go binary with a live operator dashboard.
 
+**Live demo: https://minispanner.onrender.com** (free-tier hosting, so the
+first load after a while idle can take up to a minute to wake up).
+
 ![Live dashboard: a 3-node cluster takes a benchmark load, has its leader partitioned away mid-run, and recovers through a new election without the client ever seeing an inconsistent read.](docs/media/dashboard-demo.gif)
 
 ## Architecture
@@ -96,7 +99,7 @@ crash, or a healed partition.
 | Shard scope | Single-shard MVP | Multi-shard + 2PC | Keeps the MVP honest about what's actually built; multi-shard is documented as explicit future work |
 | API transport | HTTP+JSON | gRPC | Demoability (curl-able, dashboard-friendly) over enterprise polish |
 | Correctness checking | TLA+ + Elle (existing, trusted tools) | Bespoke linearizability checker | Avoids NP-hard reimplementation risk and self-grading; independently credible |
-| Hosting | Single Go binary, Fly.io free tier | Multi-service Node stack | No cold-start/sleep issues; simpler ops for a single compiled binary |
+| Hosting | Single Go binary, deployed to Render's free tier | Multi-service Node stack | Simpler ops for a single compiled binary; the trade-off is the free tier's own cold-start sleep, noted below |
 
 Out of scope for this MVP, and documented as such rather than left silent:
 multi-shard cross-shard transactions (2PC), live cluster membership
@@ -231,20 +234,18 @@ without needing the daemon (see "Known limitations" below for the
 details). **Run and verify the full Docker build yourself** with your own
 Docker installation before trusting it in production.
 
-### Fly.io — **not deployed**
+### Live demo
 
-`fly.toml` is written and ready, but deploying it requires a Fly.io account
-and credentials not available here. To deploy it yourself:
+**https://minispanner.onrender.com** — the real 3-node cluster, deployed from
+this repo's `Dockerfile` on Render's free tier. It's a free instance, so it
+spins down after 15 minutes of inactivity; the first request after that can
+take up to a minute to wake it back up. Everything in this README — the
+leader election, the chaos injection buttons, the benchmark, the verification
+panel — is live on that URL, not a mockup.
 
-```bash
-fly launch --no-deploy   # first time only, to create/claim the app
-fly deploy
-```
-
-Once deployed, the dashboard would be reachable at the app's `.fly.dev`
-URL — fill that in here once you've deployed it, and link the GitHub repo
-once it's pushed. No live URL is claimed above because none has actually
-been stood up yet.
+`fly.toml` is also still here for anyone who'd rather run this on Fly.io
+instead (`fly launch --no-deploy` then `fly deploy`), but Render is what's
+actually running the demo above.
 
 ## Repository layout
 
