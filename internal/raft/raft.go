@@ -440,10 +440,15 @@ func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 	return reply
 }
 
-// Propose appends command to the leader's log and attempts to replicate it
-// to every peer, waiting for all replication attempts in this round to
-// finish before returning. It returns isLeader=false (and zero index/term)
-// if this node is not currently the leader.
+// Propose appends command to the leader's log, persists it, and kicks off
+// replication to every peer in the background before returning. It does
+// not wait for any peer's reply: a write's latency is therefore bounded by
+// the leader's own local append and persist, not by its slowest (or an
+// unreachable) replica. Replication and commit-index advancement happen
+// asynchronously; Raft only ever needs a majority of replicas to commit,
+// so the remaining peers simply catch up in the background. It returns
+// isLeader=false (and zero index/term) if this node is not currently the
+// leader.
 //
 // A successful return does not by itself mean the entry is committed: the
 // caller (or a later round of replication) learns that by observing the
@@ -479,7 +484,12 @@ func (n *RaftNode) propose(command []byte, wantTerm uint64) (index uint64, term 
 	peers := append([]string(nil), n.peers...)
 	n.mu.Unlock()
 
-	n.broadcastToPeers(peers, term)
+	// Fire-and-forget: the caller gets the entry's index/term as soon as
+	// it's durable locally, not once every peer (or even a majority) has
+	// replicated it. maybeAdvanceCommit (invoked from replicateToPeer as
+	// each peer replies) advances the commit index and fires OnCommit the
+	// moment a majority has replicated, independent of this call's return.
+	go n.broadcastToPeers(peers, term)
 
 	return index, term, true
 }

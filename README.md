@@ -302,13 +302,6 @@ discover by reading the code closely:
   binary if a demo cluster has been running continuously for more than
   about a week; at ~4-5MB/day per node the log stays small well past that,
   but it's a cheap habit against the unbounded growth above.
-- **`Propose` waits for every peer's reply, not just a majority.** A
-  write's latency is bounded by its slowest replica, not the median one:
-  under injected network delay, one slow or unreachable peer slows every
-  write, even though Raft only needs a majority to commit. A small,
-  well-contained fix (return once a majority replies, let the remaining
-  replication finish in the background) is plausible but has not been made
-  here.
 - **No fsync on persisted writes.** `persistLocked` writes and renames the
   state file but never calls `fsync`, so a write that's acknowledged can
   still be lost to an OS-level crash (power loss, kernel panic) that a

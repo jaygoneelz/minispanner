@@ -81,6 +81,21 @@ func TestPropose_ReplicatesToMajorityThenCommits(t *testing.T) {
 		t.Fatalf("expected index=2 term=1 (index 1 is the leader's own election no-op), got index=%d term=%d", index, term)
 	}
 
+	// Propose only waits for the entry to be durable on the leader; it
+	// replicates to peers and advances the commit index in the
+	// background, so the assertions below poll for that to catch up
+	// instead of checking immediately.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		done := len(committed) >= 2
+		mu.Unlock()
+		if done || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	if len(committed) != 2 {
@@ -96,17 +111,28 @@ func TestPropose_ReplicatesToMajorityThenCommits(t *testing.T) {
 		t.Fatalf("expected committed entry index=2 term=1, got %+v", committed[1])
 	}
 
-	// Followers must also have replicated and applied both entries.
+	// Followers must also have replicated and applied both entries. Both
+	// facts are already implied by the OnCommit wait above (a majority of
+	// {A, B, C} must include at least one of B or C), but with only 3
+	// nodes replication to the remaining peer is typically just as fast,
+	// so poll here too rather than assume it has caught up.
 	for _, n := range []*RaftNode{b, c} {
-		n.mu.Lock()
-		gotIndex := n.log.lastIndex()
-		gotCommit := n.commitIndex
-		n.mu.Unlock()
-		if gotIndex != 2 {
-			t.Fatalf("expected follower log to have both entries, got lastIndex=%d", gotIndex)
-		}
-		if gotCommit != 2 {
-			t.Fatalf("expected follower commitIndex=2, got %d", gotCommit)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			n.mu.Lock()
+			gotIndex := n.log.lastIndex()
+			gotCommit := n.commitIndex
+			n.mu.Unlock()
+			if (gotIndex == 2 && gotCommit == 2) || time.Now().After(deadline) {
+				if gotIndex != 2 {
+					t.Fatalf("expected follower log to have both entries, got lastIndex=%d", gotIndex)
+				}
+				if gotCommit != 2 {
+					t.Fatalf("expected follower commitIndex=2, got %d", gotCommit)
+				}
+				break
+			}
+			time.Sleep(time.Millisecond)
 		}
 	}
 }
@@ -151,9 +177,20 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 
 	a.Propose([]byte("set x=1"))
 
-	b.mu.Lock()
-	bLastIndex := b.log.lastIndex()
-	b.mu.Unlock()
+	// Propose only waits for the entry to be durable on the leader, not
+	// for replication to B, so poll for B to catch up instead of checking
+	// immediately.
+	var bLastIndex uint64
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		b.mu.Lock()
+		bLastIndex = b.log.lastIndex()
+		b.mu.Unlock()
+		if bLastIndex == 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if bLastIndex != 2 {
 		t.Fatalf("expected B to have replicated both entries (election no-op + set x=1), got lastIndex=%d", bLastIndex)
 	}
@@ -210,6 +247,29 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 	// own explicit b.Propose below is kept as an additional, independent
 	// current-term entry to also observe committing.
 	b.Propose([]byte("test-marker"))
+
+	// As above, Propose returns before replication/commit finishes, so
+	// poll until both entries this test cares about have been observed
+	// via OnCommit.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		var haveSetX1, haveMarker bool
+		for _, e := range committed {
+			switch string(e.Command) {
+			case "set x=1":
+				haveSetX1 = true
+			case "test-marker":
+				haveMarker = true
+			}
+		}
+		done := haveSetX1 && haveMarker
+		mu.Unlock()
+		if done || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
