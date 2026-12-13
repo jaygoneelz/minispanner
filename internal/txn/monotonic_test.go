@@ -83,9 +83,9 @@ func TestConcurrentPutsAndTxns_NoAppliedCommitTSBelowPublishedSafeTime(t *testin
 
 	// Final check: with all 40 calls settled, the store's single
 	// key "k" has exactly 40 versions (one per call, since every call wrote
-	// the same key), and their commit timestamps — the order Put actually
+	// the same key), and their commit timestamps (the order Put actually
 	// stored them in, which is sorted by commitTS, per MVCCStore.Put's own
-	// contract — must be strictly increasing with no duplicates. That is
+	// contract) must be strictly increasing with no duplicates. That is
 	// exactly "every commit timestamp this Coordinator assigned is
 	// monotonically increasing relative to every one assigned before it",
 	// the property assignCommitTSLocked exists to guarantee.

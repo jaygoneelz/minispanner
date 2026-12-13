@@ -76,7 +76,7 @@ func TestPut_NeverOverwritesPriorVersion(t *testing.T) {
 	s.Put("k", []byte("v2"), t2)
 
 	// The version at t1 must still be readable after a later version is
-	// written — Put must append, never mutate or drop prior versions.
+	// written: Put must append, never mutate or drop prior versions.
 	got, found := s.Get("k", t1)
 	if !found {
 		t.Fatalf("expected found")

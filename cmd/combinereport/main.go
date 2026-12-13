@@ -23,7 +23,7 @@ import (
 // elleReport mirrors the JSON object verification/elle/check.clj writes:
 // {commit, opCount, partitionsInjected, violations}. partitionsInjected is
 // read here only to preserve round-tripping; it is always 0 in check.clj's
-// own output (see its doc comment — the history JSON it reads carries no
+// own output (see its doc comment: the history JSON it reads carries no
 // fault-injection metadata), so the combined report's real value comes from
 // chaosMeta instead.
 type elleReport struct {

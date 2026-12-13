@@ -3,7 +3,7 @@
 A small, correctness-verified, Spanner-inspired distributed key-value store:
 Raft consensus, a simulated TrueTime clock, an MVCC store, single-shard
 multi-key transactions, a chaos-injection harness, and two independent
-correctness-verification paths (TLA+/TLC and Jepsen's Elle) — all served
+correctness-verification paths (TLA+/TLC and Jepsen's Elle), all served
 from one Go binary with a live operator dashboard.
 
 **Live demo: https://minispanner.onrender.com** (free-tier hosting, so the
@@ -68,7 +68,7 @@ An explicit `as_of` is never gated this way. It only reads what
 `GetIfSafe` already proves safe against `SafeTime()`, so the barrier has
 nothing to add there, and gating it would only cost latency for no reason.
 The wait also doesn't compete with writes for the Coordinator's
-write-serialization lock (`execMu`) — reads and writes never queue behind
+write-serialization lock (`execMu`): reads and writes never queue behind
 each other, only behind this leader catching up. In practice the window is
 a few milliseconds after an election; callers wait up to 2s before getting
 the error.
@@ -76,15 +76,15 @@ the error.
 **Read path:** client specifies a past timestamp, or omits one entirely to
 get the leader's own most recent safe snapshot (gated by leader readiness,
 above). All client requests (reads included) are routed to whichever node
-currently reports itself as Raft leader — see "All three simulated Raft
-nodes..." below — rather than being served by an arbitrary replica; what
+currently reports itself as Raft leader (see "All three simulated Raft
+nodes..." below) rather than being served by an arbitrary replica; what
 varies per-request is only the requested timestamp, which the leader
 refuses (`503`) if its own computed "safe time" hasn't caught up to it yet.
 
 All three simulated Raft nodes run as goroutines in one process, wired
 through an in-process simulated transport (not real sockets) so the chaos
 harness can deterministically drop, delay, or reorder messages between
-specific node pairs — this is what `cmd/minispanner/main.go` wires up. The
+specific node pairs; this is what `cmd/minispanner/main.go` wires up. The
 HTTP+JSON client API (`PUT /kv/{key}`, `GET /kv/{key}?as_of=<ts>`,
 `POST /txn`) and the operator dashboard are served together on one
 `http.Server`; API requests are routed to whichever node currently reports
@@ -118,31 +118,31 @@ than grading your own homework.
 1. **TLA+ + TLC** (`verification/minispanner.tla`, `verification/minispanner.cfg`):
    a formal model of **Raft's own core safety properties** (no two leaders
    in the same term; a committed entry is never lost or reordered), checked
-   exhaustively against small configurations. The model is Raft-only — it
+   exhaustively against small configurations. The model is Raft-only: it
    has no notion of TrueTime, commit timestamps, or safe time at all, so it
    says nothing about the TrueTime/commit-wait/MVCC layer built on top of
    Raft; that layer's correctness is instead exercised by Elle, below, and
    by this package's own Go tests. It also replicates a follower's whole
    log in one atomic step rather than modeling the real, incremental
-   AppendEntries RPC — see the `AppendEntries` action's own comment in the
+   AppendEntries RPC (see the `AppendEntries` action's own comment in the
    `.tla` file for why that's a smaller, simplified state space rather than
-   a conservative superset of the real protocol. So treat it as a useful,
+   a conservative superset of the real protocol). So treat it as a useful,
    exhaustively-checked model of the protocol's design, not a proof
    covering every interleaving the real implementation can reach.
 2. **Jepsen's Elle** (`verification/elle/check.clj`), run in CI against real
-   operation histories recorded by the chaos harness during live test runs
-   — including runs with injected partitions and clock skew — checking
+   operation histories recorded by the chaos harness during live test runs,
+   including runs with injected partitions and clock skew, checking
    single-key consistency on the actual implementation's behavior under
    real injected faults. The exported history includes genuinely
    successful reads (not just writes): an earlier version of this pipeline
    had every recorded read fail (every `GET` landed ahead of the serving
    replica's safe time and was refused with `503`), which made Elle's
-   "zero violations" result vacuous — it was only ever checking write
+   "zero violations" result vacuous, since it was only ever checking write
    ordering. `internal/chaos`'s CI-export test now asserts its exported
    history contains at least one successful read, so that gap can't
    silently regress.
 
-Both run as CI steps on every push (not live inside the deployed service —
+Both run as CI steps on every push (not live inside the deployed service;
 see the design spec's Section 6 for why bundling a JVM into the production
 container to run Elle on demand is both unnecessary ops weight and a
 conflation of two different things: the live interactive demo versus batch
@@ -150,16 +150,16 @@ correctness verification). CI writes the result to `report/latest.json`,
 which the running dashboard reads straight off disk and serves at
 `GET /dashboard/report` and in its verification panel. Its fields:
 
-- `commit` — the git commit the report was produced against
-- `opCount` — operations recorded in the history Elle checked
-- `partitionsInjected` — how many partitions were injected during that run
-- `tlcResult` — `"pass"` or `"fail"` from the TLC model-checking run
-- `elleViolations` — any consistency violations Elle found (empty = none)
+- `commit`: the git commit the report was produced against
+- `opCount`: operations recorded in the history Elle checked
+- `partitionsInjected`: how many partitions were injected during that run
+- `tlcResult`: `"pass"` or `"fail"` from the TLC model-checking run
+- `elleViolations`: any consistency violations Elle found (empty = none)
 
 The copy committed at `report/latest.json` as of this README was produced
 from commit `3d70a3228f1fd1382b3f0ce201c8378d8a2f58b7`: 29 operations (12
-of them successful reads — see the Elle paragraph above for why that
-specific count matters), 1 partition injected, TLC passing, zero Elle
+of them successful reads; see the Elle paragraph above for why that
+count matters), 1 partition injected, TLC passing, zero Elle
 violations. CI will overwrite this with a fresher copy on the next push
 (see the workflow's commit-back step below), so by the time you're reading
 this the committed file may point at a later commit than the one named
@@ -167,7 +167,7 @@ here; that's expected.
 
 ## Running it
 
-### `go run` — verified by hand, directly on the real binary
+### `go run`: verified by hand, directly on the real binary
 
 ```bash
 go run ./cmd/minispanner
@@ -178,7 +178,7 @@ go build -o minispanner ./cmd/minispanner && ./minispanner
 Flags: `-addr` (default `:8080`), `-report` (path to the verification
 report, default `report/latest.json`, relative to the working directory),
 `-data-dir` (directory Raft persistence reads/writes its per-node state
-files in; default `""`, meaning the working directory — the Docker image
+files in; default `""`, meaning the working directory. The Docker image
 passes `-data-dir=/data`, a directory it has already created and chowned
 to its non-root runtime user, since a root-owned working directory used to
 make the binary panic on its first persist attempt there).
@@ -211,13 +211,13 @@ This exact path has been run and exercised live with `curl`:
   above) drives Raft's normal commit-and-apply path over the whole
   restored log, replaying every previously committed write into the
   MVCCStore. Verified directly: PUT a key, hard-kill the process (`kill
-  -9`), restart it against the same `-data-dir`, and `GET` it back —
-  confirmed working end to end, not just by code inspection
+  -9`), restart it against the same `-data-dir`, and `GET` it back,
+  confirming it works end to end rather than just on paper
 
 See "Known limitations" below for what persistence does and does not
 cover.
 
-### Docker — written and self-reviewed, **not run here**
+### Docker: written and self-reviewed, **not run here**
 
 ```bash
 docker build -t minispanner .
@@ -226,9 +226,9 @@ docker run -p 8080:8080 minispanner
 
 No Docker daemon is available in this environment, so `docker build`/
 `docker run` themselves have not been executed end to end here. The
-specific failure mode this Dockerfile exists to avoid — the binary
+specific failure mode this Dockerfile exists to avoid (the binary
 panicking on its first Raft persistence write when run as a non-root user
-against a root-owned working directory — has been verified directly with
+against a root-owned working directory) has been verified directly with
 `setpriv`, simulating that exact non-root/non-owned-directory scenario
 without needing the daemon (see "Known limitations" below for the
 details). **Run and verify the full Docker build yourself** with your own
@@ -236,12 +236,12 @@ Docker installation before trusting it in production.
 
 ### Live demo
 
-**https://minispanner.onrender.com** — the real 3-node cluster, deployed from
-this repo's `Dockerfile` on Render's free tier. It's a free instance, so it
-spins down after 15 minutes of inactivity; the first request after that can
-take up to a minute to wake it back up. Everything in this README — the
-leader election, the chaos injection buttons, the benchmark, the verification
-panel — is live on that URL, not a mockup.
+**https://minispanner.onrender.com** runs the real 3-node cluster, deployed
+from this repo's `Dockerfile` on Render's free tier. It's a free instance,
+so it spins down after 15 minutes of inactivity; the first request after
+that can take up to a minute to wake it back up. Everything in this README
+(the leader election, the chaos injection buttons, the benchmark, the
+verification panel) is live on that URL, not a mockup.
 
 `fly.toml` is also still here for anyone who'd rather run this on Fly.io
 instead (`fly launch --no-deploy` then `fly deploy`), but Render is what's
@@ -249,25 +249,25 @@ actually running the demo above.
 
 ## Repository layout
 
-- `cmd/minispanner/` — the single binary that wires up and serves the
+- `cmd/minispanner/`: the single binary that wires up and serves the
   whole system.
-- `internal/raft/` — Raft consensus: leader election, log replication, and
+- `internal/raft/`: Raft consensus, covering leader election, log replication, and
   crash recovery of each node's own term/vote/log (not its MVCC key/value
-  data directly — see "Known limitations" below for exactly what that
-  does and does not cover).
-- `internal/truetime/` — the simulated TrueTime clock.
-- `internal/storage/` — the MVCC key-value store and safe-time computation.
-- `internal/commit/` — commit-wait on the write path.
-- `internal/txn/` — the multi-key transaction coordinator.
-- `internal/api/` — the HTTP+JSON client API.
-- `internal/chaos/` — the partition/clock-skew injection harness and
+  data directly; see "Known limitations" below for what that does and
+  doesn't cover).
+- `internal/truetime/`: the simulated TrueTime clock.
+- `internal/storage/`: the MVCC key-value store and safe-time computation.
+- `internal/commit/`: commit-wait on the write path.
+- `internal/txn/`: the multi-key transaction coordinator.
+- `internal/api/`: the HTTP+JSON client API.
+- `internal/chaos/`: the partition/clock-skew injection harness and
   history recording.
-- `internal/dashboard/` — the operator dashboard's backend API and
+- `internal/dashboard/`: the operator dashboard's backend API and
   embedded frontend.
-- `verification/` — the TLA+ spec and the Elle consistency checker.
-- `report/latest.json` — the latest CI verification report, read live by
+- `verification/`: the TLA+ spec and the Elle consistency checker.
+- `report/latest.json`: the latest CI verification report, read live by
   the dashboard.
-- `docs/design/` — the original design spec and implementation plan this
+- `docs/design/`: the original design spec and implementation plan this
   project was built from.
 
 ## Known limitations
@@ -282,17 +282,17 @@ discover by reading the code closely:
   election no-op entry drives Raft's normal commit-and-apply path back over
   the restored log, replaying each entry into the store. This has been
   verified directly (PUT, hard-kill, restart, GET), not just read off the
-  code — but it does mean recovery depends on that replay actually running
-  to completion, not on a point-in-time snapshot being loaded instantly.
+  code. It does mean recovery depends on that replay actually running
+  to completion, though, not on a point-in-time snapshot loading instantly.
 - **No log compaction or snapshotting.** The Raft log and the MVCC store
   both keep every entry/version forever; nothing truncates or compacts
   them. Heartbeats do not touch disk, but every log entry is persisted on
-  every node, and an idle leader still adds one closed-timestamp entry —
+  every node, and an idle leader still adds one closed-timestamp entry,
   measured at roughly every ~4 seconds in practice (the 2s loop skips a
   round whenever safe time is already recent enough), i.e. about
   20,000-26,000 entries and 4-5MB a day. Measured persist cost by
   log size: 2MB → 28ms, 14MB → 72ms, 48MB →
-  279ms — all while holding the node's main lock, which will eventually
+  279ms, all while holding the node's main lock, which will eventually
   push persist time past the 150-300ms election timeout and reintroduce
   the same spurious-election problem the leader heartbeat fix solved, just
   from a different cause, the longer a cluster runs. Out of scope to fully
@@ -303,7 +303,7 @@ discover by reading the code closely:
   about a week; at ~4-5MB/day per node the log stays small well past that,
   but it's a cheap habit against the unbounded growth above.
 - **`Propose` waits for every peer's reply, not just a majority.** A
-  write's latency is bounded by its slowest replica, not the median one —
+  write's latency is bounded by its slowest replica, not the median one:
   under injected network delay, one slow or unreachable peer slows every
   write, even though Raft only needs a majority to commit. A small,
   well-contained fix (return once a majority replies, let the remaining

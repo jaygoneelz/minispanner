@@ -58,7 +58,7 @@ func (n *RaftNode) persistLocked() error {
 
 	path := persistFilePath(n.dataDir, n.id)
 	// Defensively ensure the directory exists rather than assuming whatever
-	// created this RaftNode (or a container's entrypoint) already did —
+	// created this RaftNode (or a container's entrypoint) already did. It's
 	// cheap, and it means a misconfigured or missing data directory shows up
 	// as a clear error from the write below rather than this being one more
 	// thing that must be set up exactly right to avoid a panic.

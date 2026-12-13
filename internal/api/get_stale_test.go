@@ -134,8 +134,8 @@ func TestGet_DefaultAsOf_DoesNotServeStaleReadFromNewLeader(t *testing.T) {
 	// Fire the GET as soon as the new leader is visible. AwaitReadyForRead
 	// (called from handleGet before it reads SafeTime()) must block out any
 	// window where SafeTime() would still resolve to the stale ctr=1, so this
-	// single request must end either in the correct, caught-up value or a 503
-	// — never a 200 with the old value.
+	// single request must end either in the correct, caught-up value or a 503,
+	// never a 200 with the old value.
 	rec := doRequest(t, h, http.MethodGet, "/kv/ctr", nil)
 	switch rec.Code {
 	case http.StatusOK:
@@ -153,7 +153,7 @@ func TestGet_DefaultAsOf_DoesNotServeStaleReadFromNewLeader(t *testing.T) {
 	}
 
 	// A follow-up request, once the leader has had time to finish catching
-	// up, must succeed with the committed value — proving the first request
+	// up, must succeed with the committed value, proving the first request
 	// (whichever outcome it hit) wasn't masking a permanently broken leader.
 	deadline = time.Now().Add(5 * time.Second)
 	for {

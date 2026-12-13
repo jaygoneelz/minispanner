@@ -236,9 +236,9 @@ func TestChaosSuite_ExportsHistoryForCI(t *testing.T) {
 	doPut(rec, h, "skew-baseline", []byte("before"))
 	baselineElapsed := time.Since(baselineStart)
 
-	// Widen cluster.clock's uncertainty directly — the same Clock instance
+	// Widen cluster.clock's uncertainty directly (the same Clock instance
 	// wired into cluster.server (via api.NewServer) and so into every PUT's
-	// commit-wait — rather than through harness.InjectSkew: InjectSkew now
+	// commit-wait), rather than through harness.InjectSkew: InjectSkew now
 	// auto-reverts after its given duration, using
 	// that same duration as both the new uncertainty and how long it stays
 	// in effect, which would revert this skew partway through the very wait

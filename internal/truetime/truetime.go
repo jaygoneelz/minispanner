@@ -46,7 +46,7 @@ func (c *Clock) SetUncertainty(d time.Duration) {
 // Uncertainty returns the clock's current uncertainty half-width, as last
 // set by SetUncertainty (zero by default). It exists mainly for a caller
 // that needs to widen uncertainty temporarily and restore the prior value
-// afterward — see internal/chaos.Harness.InjectSkew.
+// afterward; see internal/chaos.Harness.InjectSkew.
 func (c *Clock) Uncertainty() time.Duration {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

@@ -21,7 +21,7 @@ import (
 
 // staticFS embeds the dashboard's static frontend
 // (index.html/app.js/styles.css) into the binary, so Handler can serve it
-// regardless of the process's working directory — unlike defaultReportPath,
+// regardless of the process's working directory. Unlike defaultReportPath,
 // which intentionally reads from disk at request time so it always reflects
 // the latest CI-committed report.
 //
@@ -47,13 +47,13 @@ const defaultReportPath = "report/latest.json"
 // caller supplies against real cluster members, so nodes is a
 // map[string]*raft.RaftNode here instead of a slice.
 //
-// Two more parameters exist for the same reason — handing the server
+// Two more parameters exist for the same reason: handing the server
 // dependencies it has no way to build itself, rather than constructing them
 // internally:
 //
 //   - stores map[string]*storage.MVCCStore: GET /dashboard/state reports a
 //     replication-lag figure per node (see nodeState's doc comment for the
-//     exact definition), which requires each node's own MVCCStore.SafeTime —
+//     exact definition), which requires each node's own MVCCStore.SafeTime;
 //     nothing else hands DashboardServer a store any other way.
 //   - clocks map[string]*truetime.Clock: POST /dashboard/chaos/skew calls
 //     chaos.Harness.InjectSkew(clock *truetime.Clock, d time.Duration),
@@ -123,8 +123,8 @@ func (s *DashboardServer) Handler() http.Handler {
 // advanced its safe-read watermark (time.Since(store.SafeTime())), in
 // milliseconds. This formula was chosen because it directly answers the
 // operator-facing question this
-// endpoint exists for — "how far behind real time can this node's reads be
-// trusted as of right now?" — without needing a second node's state as a
+// endpoint exists for ("how far behind real time can this node's reads be
+// trusted as of right now?") without needing a second node's state as a
 // reference point, unlike e.g. "my safeTime minus the leader's safeTime",
 // which breaks down whenever the leader itself is unreachable (the case an
 // operator most wants visibility into during a partition). A healthy,
@@ -229,7 +229,7 @@ func (s *DashboardServer) handleChaosPartition(w http.ResponseWriter, r *http.Re
 // skewRequest is POST /dashboard/chaos/skew's request body. Duration is a Go
 // duration string, parsed with time.ParseDuration (capped at
 // maxChaosDuration), and becomes the named node's clock's new uncertainty
-// half-width (see truetime.Clock.SetUncertainty) until it auto-reverts —
+// half-width (see truetime.Clock.SetUncertainty) until it auto-reverts;
 // see chaos.Harness.InjectSkew.
 type skewRequest struct {
 	Node     string `json:"node"`

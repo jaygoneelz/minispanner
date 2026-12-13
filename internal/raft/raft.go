@@ -635,9 +635,9 @@ func (n *RaftNode) collectToApplyLocked(upTo uint64) []LogEntry {
 
 // applyUpTo advances lastApplied to upTo (if it isn't already there or
 // past it) and invokes the OnCommit callback, in increasing index order,
-// for every newly-applied entry. The whole operation — reading the
+// for every newly-applied entry. The whole operation (reading the
 // current lastApplied, computing the entries to deliver, advancing
-// lastApplied, and running the callback for each entry — happens under
+// lastApplied, and running the callback for each entry) happens under
 // applyMu, so at most one call to applyUpTo is ever doing this at a time
 // across the whole node. That is what guarantees OnCommit never observes
 // entries out of index order, even when two commit-advancing events (two

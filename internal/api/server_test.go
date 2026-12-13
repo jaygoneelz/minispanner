@@ -184,7 +184,7 @@ func TestGet_AsOfAheadOfSafeTime_Returns503(t *testing.T) {
 // OnCommit callback and Raft's serialized, in-log-order commit delivery, so
 // two concurrent PUTs' direct-Apply calls could land out of commit order and
 // advance MVCCStore.safeTime past an entry that had not actually been
-// applied yet — defeating GetIfSafe's stale-read refusal for exactly the key
+// applied yet, defeating GetIfSafe's stale-read refusal for exactly the key
 // whose write raced behind.
 //
 // This test drives many concurrent PUTs, on distinct keys, through the real
@@ -195,7 +195,7 @@ func TestGet_AsOfAheadOfSafeTime_Returns503(t *testing.T) {
 // bug, a goroutine whose own write had not yet reached store.Apply could
 // still observe safe==true (because some *other*, concurrently-applied
 // PUT's higher commitTS had already pushed safeTime past it) while its own
-// key was not yet found — the exact "safe:true when it shouldn't be"
+// key was not yet found: the exact "safe:true when it shouldn't be"
 // violation this asserts can't happen. It can't happen in the fixed design
 // because ExecutePut only returns once its own entry has been applied (see
 // Coordinator.applyWrites: safeTime is advanced in the same onCommit
@@ -236,7 +236,7 @@ func TestPut_ConcurrentDifferentKeys_NoSafeTimeAheadOfUnappliedWrite(t *testing.
 
 			// Check this write's own visibility immediately, from the same
 			// goroutine that just completed it, while every other PUT
-			// goroutine is still racing concurrently — this is the window
+			// goroutine is still racing concurrently; this is the window
 			// in which the old bug's safeTime-ahead-of-unapplied-write
 			// defect could be observed.
 			asOf := resp.CommitTS.Format(time.RFC3339Nano)

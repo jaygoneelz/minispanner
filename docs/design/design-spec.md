@@ -1,4 +1,4 @@
-# MiniSpanner — Design Spec
+# MiniSpanner: Design Spec
 
 Date: 2026-12-06
 Status: Approved for implementation planning (pending final sign-off)
@@ -9,7 +9,7 @@ MiniSpanner is a portfolio project built to stand out in applications to
 Google, Meta, Amazon, and Microsoft for internship, graduate, and
 mid-to-senior software engineering roles. Rather than inventing a novel
 product, it deliberately builds a small, correctness-verified version of a
-real, famous, named system — Google's Spanner — because FAANG-style hiring
+real, famous, named system, Google's Spanner, because FAANG-style hiring
 explicitly rewards documented architecture trade-offs, handled failure
 modes, and real scale/correctness metrics over originality for its own
 sake (see "Rationale" below for sourcing).
@@ -45,7 +45,7 @@ databases."
   widely cited and respected systems papers in the industry, and its
   core ideas (consensus replication, bounded-uncertainty clocks) underlie
   systems at Meta (TAO), Amazon (DynamoDB), and Microsoft (Cosmos DB)
-  as well as Google — making it broadly relevant across all four target
+  as well as Google, making it broadly relevant across all four target
   companies, not just one.
 
 ## 3. Scope
@@ -86,7 +86,7 @@ databases."
 ### Explicitly out of scope (v2 / future work, documented as such)
 
 - Multi-shard data model with cross-shard distributed transactions
-  (two-phase commit across Raft groups) — Spanner's hardest and most
+  (two-phase commit across Raft groups). This is Spanner's hardest and most
   distinctive feature, deferred because it roughly doubles the project's
   complexity and the MVP's single-shard scope is sufficient to
   demonstrate the core consensus + TrueTime + verification story
@@ -156,11 +156,11 @@ timestamp. This is what makes consistent snapshot reads possible.
   Depends only on RaftNode's committed log.
 - `Dashboard/Bench`: a pure observer. Reads cluster state and metrics
   and issues chaos commands only through the same client API everyone
-  else uses — never touches internal state directly.
+  else uses, never touching internal state directly.
 
 **Why TrueTime matters even at single-shard scope**: within one Raft
 group, the leader already serializes every write into a single log, so
-log order alone matches real-world causality — commit-wait across a
+log order alone matches real-world causality; commit-wait across a
 single group is not, by itself, load-bearing for correctness. What *is*
 load-bearing at this scope is safe stale reads: a follower answering
 "read as of timestamp T" must be certain, without asking the leader,
@@ -175,12 +175,12 @@ oversight.
 Two independent, complementary verification paths, both producing
 artifacts that are shown live in the dashboard and cited in the README:
 
-1. **TLA+ specification + TLC model checking** — a formal model of the
+1. **TLA+ specification + TLC model checking**: a formal model of the
    Raft + TrueTime protocol's safety properties (e.g. "no two leaders
    in the same term," "a committed entry is never lost or reordered"),
    checked exhaustively by TLC against small configurations. This
    verifies the *design*, independent of implementation bugs.
-2. **Jepsen's Elle, run against real execution histories, in CI** — the
+2. **Jepsen's Elle, run against real execution histories, in CI**: the
    chaos harness logs every operation and its real-time ordering during
    a test run (including runs with injected partitions and clock skew);
    that history is fed into Elle (used as-is, a small Go <-> Clojure/JVM
@@ -194,19 +194,19 @@ deployed service. This matters operationally, not just stylistically:
 bundling a JVM into the production container to shell out to Elle on
 demand would add meaningful image size, memory, and cold-start cost that
 the free-tier deployment (Section 7) isn't sized for, and it conflates
-two genuinely different things — the interactive demo (a visitor
+two genuinely different things: the interactive demo (a visitor
 triggering a real partition and watching the live cluster degrade and
 recover) and correctness verification (inherently a batch operation,
 which is also how real Jepsen reports work). CI writes a small JSON
 report (commit SHA, operation count, partitions injected, violations
 found) that the deployed dashboard reads and displays statically. The
-interactive "inject partition" control in the dashboard is unaffected —
-visitors still get the live, real-time demo — it simply isn't what's
+interactive "inject partition" control in the dashboard is unaffected;
+visitors still get the live, real-time demo, it simply isn't what's
 being Elle-checked in that moment. "Every commit is formally verified"
 is both a more honest and a stronger claim than "verified whenever
 someone happens to click a button."
 
-No bespoke, self-written linearizability checker is built — that was
+No bespoke, self-written linearizability checker is built. That was
 considered and explicitly rejected as a scope risk (general linearizability
 checking is NP-hard; reimplementing something like Porcupine/Knossos from
 scratch risked becoming its own multi-week project) and as a credibility
@@ -219,14 +219,13 @@ All three simulated Raft nodes and the dashboard/API server run as a
 single Go binary. Each node is a separate goroutine with its own RaftNode,
 TrueTimeClock, and MVCCStore instance; inter-node RPCs go through an
 in-process simulated transport (not real sockets) so the chaos harness can
-drop, delay, or reorder specific messages deterministically — a standard
+drop, delay, or reorder specific messages deterministically, a standard
 approach for demoing multi-node behavior on one host without requiring
-real separate machines or OS-level network manipulation. Deployed as a single always-on service on
-Fly.io's free tier (chosen over Node-oriented free hosts researched
-earlier in this project's planning, since a compiled Go binary has none
-of the cold-start/sleep-on-idle problems that affected the Node-based
-options). Public GitHub repo linked from the portfolio site and the repo
-README.
+real separate machines or OS-level network manipulation. Deployed as a
+single service on Render's free tier (chosen over Fly.io once Fly dropped
+its no-card free tier; Render needs no payment method, at the cost of the
+free plan sleeping after 15 minutes idle rather than staying always-on).
+Public GitHub repo linked from the portfolio site and the repo README.
 
 ## 8. Trade-offs summary (for the README)
 

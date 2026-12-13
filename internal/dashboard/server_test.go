@@ -174,7 +174,7 @@ func TestChaosPartition_TriggersHarnessInjectPartition(t *testing.T) {
 	// should not be delivered. The surest external signal available through
 	// this package's own interfaces is that the request is accepted (200) and
 	// that supplying an unknown node name is rejected instead (tested
-	// separately) — i.e. the handler really is decoding the body and calling
+	// separately), i.e. the handler really is decoding the body and calling
 	// through to the harness rather than silently no-op'ing.
 }
 

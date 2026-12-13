@@ -25,7 +25,7 @@ const pollInterval = 2 * time.Millisecond
 // it directly: a caller with its own serialization point and its own need
 // for a timestamp monotonically increasing relative to its own prior
 // assignments (not just relative to the wall clock) assigns the commit
-// timestamp itself and calls WaitUntilPast separately, after proposing —
+// timestamp itself and calls WaitUntilPast separately, after proposing,
 // see Coordinator.assignCommitTSLocked and the txn package's Execute/
 // ExecutePut.
 func CommitWaitWrite(clock *truetime.Clock, propose func(ts time.Time) error) error {

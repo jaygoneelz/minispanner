@@ -186,8 +186,8 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 	}
 
 	// The entry must still be present in the new leader's log. (B's log also
-	// carries the pre-crash election no-op at index 1, and — since
-	// b.startElection() above already made B leader — its own fresh
+	// carries the pre-crash election no-op at index 1, and, since
+	// b.startElection() above already made B leader, its own fresh
 	// election no-op at a later index; this test only cares that "set x=1"
 	// itself survived somewhere in there.)
 	b.mu.Lock()
@@ -204,8 +204,8 @@ func TestLeaderCrashAfterMajorityReplication_EntryPreservedByNewLeader(t *testin
 	}
 
 	// b.startElection() (above) itself already proposes and replicates its
-	// own election no-op the moment B becomes leader, which — per Raft's
-	// commitment rule — already commits everything up through it, including
+	// own election no-op the moment B becomes leader, which, per Raft's
+	// commitment rule, already commits everything up through it, including
 	// the still-uncommitted "set x=1" entry from the old leader. The test's
 	// own explicit b.Propose below is kept as an additional, independent
 	// current-term entry to also observe committing.

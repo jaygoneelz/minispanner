@@ -76,7 +76,7 @@ func decodeInt(b []byte) uint64 {
 // racing against each other with no test-level mutex serializing them.
 // Correctness must come entirely from the Coordinator's own synchronization
 // (its read-compute-propose critical section plus Raft's single-leader
-// proposal ordering) — if either goroutine's read could observe the other's
+// proposal ordering), if either goroutine's read could observe the other's
 // stale pre-increment value, the final count would be 1 instead of 2 (a
 // lost update).
 func TestExecute_ConcurrentOverlappingWrites_NoLostUpdate(t *testing.T) {

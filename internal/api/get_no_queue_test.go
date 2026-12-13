@@ -59,7 +59,7 @@ func TestGet_DoesNotQueueBehindSlowWrite(t *testing.T) {
 
 	// Warm up: let the leader apply its own term's no-op and a first write so
 	// AwaitReadyForRead's own barrier is already satisfied before we measure
-	// GET latency — the thing under test is queuing behind execMu, not the
+	// GET latency: the thing under test is queuing behind execMu, not the
 	// ordinary readiness wait.
 	if _, err := coord.ExecutePut("warmup", []byte("v")); err != nil {
 		t.Fatalf("warmup ExecutePut: %v", err)
@@ -107,7 +107,7 @@ func TestGet_DoesNotQueueBehindSlowWrite(t *testing.T) {
 
 	const budget = 500 * time.Millisecond
 	if maxLatency > budget {
-		t.Fatalf("GET latency %v exceeded %v budget while a write was stuck in execMu — GETs appear to be queuing behind writes", maxLatency, budget)
+		t.Fatalf("GET latency %v exceeded %v budget while a write was stuck in execMu: GETs appear to be queuing behind writes", maxLatency, budget)
 	}
 	t.Logf("max GET latency while a write was stuck in execMu: %v (budget %v)", maxLatency, budget)
 

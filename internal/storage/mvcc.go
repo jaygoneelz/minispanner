@@ -92,13 +92,13 @@ func (s *MVCCStore) Get(key string, asOf time.Time) (value []byte, found bool) {
 // A RaftNode exposes only a single OnCommit callback slot, and in this
 // system that slot is claimed by internal/txn.Coordinator (not Apply
 // directly): Coordinator decodes its own envelope format and calls Apply
-// itself, once per key, inside its own OnCommit callback — see
+// itself, once per key, inside its own OnCommit callback; see
 // Coordinator.applyWrites. Apply still runs with RaftNode's internal
 // applyMu lock held (RaftNode invokes OnCommit, which invokes Coordinator's
 // callback, which invokes Apply, all before applyMu is released), so the
 // same constraint applies transitively: nothing in this call chain may call
 // back into a RaftNode method that itself needs applyMu (Propose,
-// HandleAppendEntries, etc.) — doing so deadlocks. Apply only touches
+// HandleAppendEntries, etc.), since doing so deadlocks. Apply only touches
 // MVCCStore's own internal state (via Put).
 func (s *MVCCStore) Apply(entry raft.LogEntry) {
 	var cmd putCommand
@@ -135,8 +135,8 @@ func (s *MVCCStore) VersionTimestamps(key string) []time.Time {
 
 // AdvanceSafeTime moves safeTime forward to ts, if ts is later than the
 // current safeTime, without writing any key version. This is what lets a
-// "closed timestamp" advance — a committed log entry carrying no writes at
-// all (see internal/txn's Coordinator.maybeAdvanceClosedTimestamp) — push
+// "closed timestamp" advance (a committed log entry carrying no writes at
+// all, see internal/txn's Coordinator.maybeAdvanceClosedTimestamp) push
 // safeTime forward on an otherwise-idle replica, exactly the way a real
 // write's Apply already does as a side effect of applying its version.
 func (s *MVCCStore) AdvanceSafeTime(ts time.Time) {

@@ -113,7 +113,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 // leader's own readiness barrier (the same one PUT and txn Execute wait on),
 // since a newly elected leader's SafeTime() can otherwise look current while
 // it is still a few milliseconds into applying entries earlier leaders
-// committed — serving a stale read. An explicit as_of is never gated this
+// committed, serving a stale read. An explicit as_of is never gated this
 // way: it only ever reads what GetIfSafe already proves is safe against
 // SafeTime(), so there's nothing for the barrier to protect there. An
 // explicit as_of ahead of SafeTime() still gets a 503 rather than a possibly

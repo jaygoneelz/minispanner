@@ -10,20 +10,20 @@
 
 ## Global Constraints
 
-- Go for all core system code; single shard (one Raft group) for this MVP — multi-shard/2PC is out of scope.
+- Go for all core system code; single shard (one Raft group) for this MVP; multi-shard/2PC is out of scope.
 - 3-node Raft cluster; nodes are goroutines in one binary communicating over an in-process transport, not real sockets.
 - Client API is HTTP+JSON only, not gRPC: `PUT /kv/{key}`, `GET /kv/{key}?as_of=<ts>`, `POST /txn`.
-- No bespoke linearizability checker is written. Correctness verification uses only TLA+/TLC (design) and Jepsen's Elle (implementation), both run in CI against every commit — never live inside the deployed service.
+- No bespoke linearizability checker is written. Correctness verification uses only TLA+/TLC (design) and Jepsen's Elle (implementation), both run in CI against every commit, never live inside the deployed service.
 - Deployment is a single always-on Go binary on Fly.io's free tier.
 - Out of scope for this plan (do not build): multi-shard transactions/2PC, live cluster membership changes, 5-node/configurable fault tolerance.
 
 ## Review Focus
 
-- Leader crashes after replicating an entry to a majority but before acking the client — a new leader must preserve that entry; the write must not be lost or silently reordered. (Task 3)
-- A network partition that still leaves a majority (e.g. 2-of-3 nodes isolated from the third) — the majority side must keep committing writes while the minority side correctly stalls rather than serving incorrect data. (Task 4)
-- Clock uncertainty widened mid-commit (simulated clock skew) — the leader's commit-wait must wait out the wider bound rather than ack early and violate external consistency. (Task 8)
-- A follower asked to serve a stale read "as of" a timestamp it has not yet caught up to — it must refuse or delay, never silently serve an older, wrong value as if it were current. (Task 9)
-- Two concurrent transactions touching overlapping keys — the single-shard coordinator must serialize them so neither produces a lost update. (Task 10)
+- Leader crashes after replicating an entry to a majority but before acking the client: a new leader must preserve that entry; the write must not be lost or silently reordered. (Task 3)
+- A network partition that still leaves a majority (e.g. 2-of-3 nodes isolated from the third): the majority side must keep committing writes while the minority side correctly stalls rather than serving incorrect data. (Task 4)
+- Clock uncertainty widened mid-commit (simulated clock skew): the leader's commit-wait must wait out the wider bound rather than ack early and violate external consistency. (Task 8)
+- A follower asked to serve a stale read "as of" a timestamp it has not yet caught up to: it must refuse or delay, never silently serve an older, wrong value as if it were current. (Task 9)
+- Two concurrent transactions touching overlapping keys: the single-shard coordinator must serialize them so neither produces a lost update. (Task 10)
 
 ---
 
@@ -78,7 +78,7 @@ Run: `go mod init minispanner`
 
 - [ ] **Step 2: Write `cmd/minispanner/main.go`**
 
-A `main()` that prints `"minispanner: scaffold ok"` and returns. No logic yet — later tasks replace this body.
+A `main()` that prints `"minispanner: scaffold ok"` and returns. No logic yet; later tasks replace this body.
 
 - [ ] **Step 3: Write `.github/workflows/verify.yml`**
 
@@ -105,7 +105,7 @@ git commit -m "chore: project scaffold and CI skeleton"
 
 **Interfaces:**
 - Produces: `type RaftNode struct { ... }`, `func NewRaftNode(id string, peers []string, transport Transport) *RaftNode`, `func (n *RaftNode) CurrentTerm() uint64`, `func (n *RaftNode) Role() Role` (`Follower`/`Candidate`/`Leader`), `func (n *RaftNode) Start()` (begins election-timeout loop), `type RequestVoteArgs struct { Term uint64; CandidateID string; LastLogIndex, LastLogTerm uint64 }`, `type RequestVoteReply struct { Term uint64; VoteGranted bool }`, `func (n *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply`.
-- Consumes: `Transport` interface from Task 4 — define the interface here as a forward declaration (`type Transport interface { Send(to string, rpc any) (any, error) }`); Task 4 implements it.
+- Consumes: `Transport` interface from Task 4. Define the interface here as a forward declaration (`type Transport interface { Send(to string, rpc any) (any, error) }`); Task 4 implements it.
 
 - [ ] **Step 1: Write failing tests for term and vote invariants**
 
@@ -359,7 +359,7 @@ git commit -m "feat(storage): MVCC versioned key-value store"
 
 **Interfaces:**
 - Consumes: `truetime.Clock.Now()` from Task 6; `RaftNode.Propose` from Task 3.
-- Produces: `func CommitWaitWrite(clock *truetime.Clock, propose func(ts time.Time) error) error` — assigns a commit timestamp from `clock.Now()`'s latest bound, proposes it, then blocks until `clock.Now()`'s earliest bound exceeds the assigned commit timestamp before returning.
+- Produces: `func CommitWaitWrite(clock *truetime.Clock, propose func(ts time.Time) error) error`: assigns a commit timestamp from `clock.Now()`'s latest bound, proposes it, then blocks until `clock.Now()`'s earliest bound exceeds the assigned commit timestamp before returning.
 
 - [ ] **Step 1: Write failing tests, including the Review Focus clock-skew case**
 
@@ -445,7 +445,7 @@ git commit -m "feat(storage): safe-time computation for stale reads"
 
 **Interfaces:**
 - Consumes: `RaftNode.Propose`, `MVCCStore` from Tasks 3, 7.
-- Produces: `type TxnRequest struct { Reads []string; Writes map[string][]byte }`, `type TxnResult struct { Values map[string][]byte; CommitTS time.Time }`, `func (c *Coordinator) Execute(req TxnRequest) (TxnResult, error)` — serializes the whole read-write set through a single `Propose` call so the Raft log order is the transaction order.
+- Produces: `type TxnRequest struct { Reads []string; Writes map[string][]byte }`, `type TxnResult struct { Values map[string][]byte; CommitTS time.Time }`, `func (c *Coordinator) Execute(req TxnRequest) (TxnResult, error)`: serializes the whole read-write set through a single `Propose` call so the Raft log order is the transaction order.
 
 - [ ] **Step 1: Write failing test for the Review Focus concurrent-overlap case**
 
@@ -464,7 +464,7 @@ Expected: FAIL
 
 - [ ] **Step 3: Implement `Coordinator.Execute`**
 
-Encode the whole transaction (reads + writes) as a single opaque command proposed through `RaftNode.Propose`; because a single Raft group has one leader serializing all proposals, encoding the entire txn as one log entry is what prevents interleaving — the leader reads current `MVCCStore` state, computes the writes, and proposes the resulting write-set atomically.
+Encode the whole transaction (reads + writes) as a single opaque command proposed through `RaftNode.Propose`; because a single Raft group has one leader serializing all proposals, encoding the entire txn as one log entry is what prevents interleaving: the leader reads current `MVCCStore` state, computes the writes, and proposes the resulting write-set atomically.
 
 - [ ] **Step 4: Run test, verify it passes**
 
@@ -765,8 +765,8 @@ git commit -m "feat: wire up full system, deploy to Fly.io, write README"
 
 **2. Step scan:** Checked each task's steps against "exactly one reasonable thing." Task 10's implementation step originally risked under-specifying how atomicity is achieved; added the one-line note that encoding the whole txn as a single `Propose` call is what prevents interleaving, since that's a decision the spec implies but doesn't spell out. No other steps left a load-bearing decision unstated.
 
-**3. Type consistency:** Traced `RaftNode.Propose` (Task 3) through to Task 8's `commit.CommitWaitWrite` and Task 10's `txn.Coordinator.Execute`, both of which consume it with the same signature. `MVCCStore.GetIfSafe` (Task 9) is consumed with matching fields by Task 11's `GET` handler. `chaos.Operation`'s JSON field names (Task 12) are referenced verbatim by Task 14's `check.clj` mapping — flagged explicitly in Task 12's implementation step as a cross-task contract, since a silent rename would break Task 14 without either task's own tests catching it.
+**3. Type consistency:** Traced `RaftNode.Propose` (Task 3) through to Task 8's `commit.CommitWaitWrite` and Task 10's `txn.Coordinator.Execute`, both of which consume it with the same signature. `MVCCStore.GetIfSafe` (Task 9) is consumed with matching fields by Task 11's `GET` handler. `chaos.Operation`'s JSON field names (Task 12) are referenced verbatim by Task 14's `check.clj` mapping; flagged explicitly in Task 12's implementation step as a cross-task contract, since a silent rename would break Task 14 without either task's own tests catching it.
 
 **4. Review Focus:** All five items have an owning task and an explicit test (leader-crash -> Task 3; majority-partition -> Task 4; clock-skew mid-commit -> Task 8; stale-read refusal -> Task 9; concurrent-overlap -> Task 10).
 
-**5. Proportion:** This plan is long because the spec itself describes a large system (18 tasks across consensus, time, storage, transactions, two independent verification tools, a UI, and deployment) — not because any single task over-specifies. Code blocks are limited to test signatures/assertions and interface declarations; every implementation step is a signature plus a one-line approach note, not a transcript of the solution.
+**5. Proportion:** This plan is long because the spec itself describes a large system (18 tasks across consensus, time, storage, transactions, two independent verification tools, a UI, and deployment), not because any single task over-specifies. Code blocks are limited to test signatures/assertions and interface declarations; every implementation step is a signature plus a one-line approach note, not a transcript of the solution.

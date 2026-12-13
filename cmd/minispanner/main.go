@@ -91,8 +91,8 @@ func main() {
 
 	// Every node gets its own txn.Coordinator, which claims that node's
 	// single OnCommit slot (see internal/txn's Coordinator doc comment) and
-	// applies every committed entry — transactions and single-key PUTs
-	// alike — to that node's own MVCCStore in Raft's own commit order. This
+	// applies every committed entry, transactions and single-key PUTs
+	// alike, to that node's own MVCCStore in Raft's own commit order. This
 	// isn't just the leader: a follower that later becomes leader (after a
 	// crash or partition heals) needs its own Coordinator already wired up
 	// and its own store already caught up, so every node is symmetric here.
@@ -149,9 +149,9 @@ func main() {
 	// go to any replica, but routing every request through the leader keeps
 	// this demo's HTTP surface simple). Since the leader can change at any
 	// time (election, crash, partition), leaderAPIHandler picks whichever
-	// node currently reports Role() == Leader at request time — the same
-	// pattern an earlier internal test harness for this used — rather than binding
-	// the API permanently to whichever node happened to win the initial
+	// node currently reports Role() == Leader at request time, the same
+	// pattern an earlier internal test harness for this used, rather than
+	// binding the API permanently to whichever node happened to win the initial
 	// election.
 	leaderAPIHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var best string
